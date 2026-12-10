@@ -114,6 +114,49 @@ Before you use it:
 Set `ANTHROPIC_UPSTREAM_URL` on the backend to forward somewhere other than
 `https://api.anthropic.com`.
 
+### Agents that already emit OpenTelemetry traces
+
+If the agent is instrumented with OpenTelemetry (OpenLLMetry, OpenInference,
+a framework's built-in tracing, or your own spans), point its OTLP exporter
+at the debugger. Nothing else changes, and the Claude API is called directly:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8000/otel
+export OTEL_EXPORTER_OTLP_HEADERS=x-agentdebug-key=adb_...
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+```
+
+The endpoint speaks OTLP over HTTP (protobuf or JSON, gzip accepted), not
+gRPC. An `Authorization: Bearer adb_...` header works too, and so does putting
+the key in the path (`/otel/adb_...`) for exporters that cannot send headers.
+
+Each trace becomes a run:
+
+- A span for a model call or a tool call becomes a step, with its model,
+  token counts, input, output, timing and error.
+- A span for an agent names the run. An agent span nested inside another
+  agent becomes a sub-agent run, placed under the tool call that started it.
+- Every other span (HTTP, database) only tells the debugger what is nested
+  inside what. Metrics and logs are accepted and dropped.
+
+Spans are recognised by their attributes: the OpenTelemetry GenAI conventions
+(`gen_ai.*`), OpenInference (`openinference.span.kind`, `llm.*`,
+`input.value`) and OpenLLMetry (`traceloop.*`). Redaction applies if the
+project has it on.
+
+Limits:
+
+- What you see is what your instrumentation records. Many libraries leave
+  message content out unless you turn it on, and then steps show only names,
+  timing and tokens.
+- A span is sent when it ends, so a run fills in as its parts finish rather
+  than step by step, and a run page that is open while that happens may need
+  a reload.
+- A model call that some libraries report as two spans is counted once when
+  the two overlap and carry the same numbers.
+- Model providers other than Claude are recorded, but cost is only estimated
+  for the Claude models in the price table.
+
 ### Several agents
 
 A run started while another run is open becomes that run's **sub-agent run**.

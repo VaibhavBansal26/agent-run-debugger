@@ -9,6 +9,7 @@ dependencies = [
     "django-cors-headers>=4.9.0",
     "djangorestframework>=3.18.3",
     "httpx2>=2.18",
+    "opentelemetry-proto>=1.30",
     "psycopg[binary]>=3.3.10",
 ]
 

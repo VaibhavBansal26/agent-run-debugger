@@ -118,3 +118,23 @@ class Step(models.Model):
 
     def __str__(self):
         return f"#{self.index} {self.kind}:{self.name}"
+
+
+class OtelSpan(models.Model):
+    """One span received over OpenTelemetry, reduced to what the debugger shows
+    (see traces/otel.py). A trace's runs are rebuilt from these as spans arrive."""
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="otel_spans")
+    trace_id = models.CharField(max_length=32)
+    span_id = models.CharField(max_length=16)
+    parent_id = models.CharField(max_length=16, blank=True)
+    kind = models.CharField(max_length=10)  # llm, tool, agent or other
+    started_at = models.DateTimeField(null=True, blank=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    data = models.JSONField(default=dict)
+    received_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["project", "trace_id", "span_id"], name="one_row_per_span")
+        ]

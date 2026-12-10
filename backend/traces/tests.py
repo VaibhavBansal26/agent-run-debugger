@@ -724,3 +724,200 @@ class ProxyTests(SignedInTestCase):
         response = self.ask([{"role": "user", "content": "hello"}])
         self.assertEqual((response.status_code, response.json()["type"]), (502, "error"))
         self.assertEqual(self.runs()[0]["status"], "running")    # retryable: the SDK will try again
+
+
+class OtelTests(SignedInTestCase):
+    TRACE = "0af7651916cd43dd8448eb211c80319c"
+    T0 = 1_780_000_000_000_000_000   # nanoseconds
+
+    def setUp(self):
+        super().setUp()
+        self.project = Project.objects.create(name="traced")
+        self.join(self.project)
+        self.key = {"HTTP_X_AGENTDEBUG_KEY": self.project.api_key}
+
+    def span(self, span_id, name, parent="", start=0, seconds=1, error="", trace=None, **attrs):
+        def value(v):
+            if isinstance(v, bool):
+                return {"boolValue": v}
+            if isinstance(v, int):
+                return {"intValue": str(v)}
+            return {"stringValue": v if isinstance(v, str) else json.dumps(v)}
+
+        start_ns = self.T0 + start * 1_000_000_000
+        return {
+            "traceId": trace or self.TRACE, "spanId": f"{span_id:016x}",
+            "parentSpanId": f"{parent:016x}" if parent else "", "name": name,
+            "startTimeUnixNano": str(start_ns), "endTimeUnixNano": str(start_ns + seconds * 1_000_000_000),
+            "attributes": [{"key": k.replace("__", "."), "value": value(v)} for k, v in attrs.items()],
+            "status": {"code": 2, "message": error} if error else {},
+        }
+
+    def send(self, *spans, **extra):
+        body = {"resourceSpans": [{"scopeSpans": [{"spans": list(spans)}]}]}
+        return self.client.post("/otel/v1/traces", body, format="json", **{**self.key, **extra})
+
+    def runs(self):
+        return self.client.get("/api/runs/?all=1").data["results"]
+
+    def run_named(self, name):
+        run = next(r for r in self.runs() if r["name"] == name)
+        return self.client.get(f"/api/runs/{run['id']}/").data
+
+    def agent_trace(self):
+        """request -> agent -> (model call, tool, model call), in GenAI convention attributes."""
+        return [
+            self.span(1, "POST /support", seconds=10),
+            self.span(2, "invoke_agent support", parent=1, seconds=9,
+                      gen_ai__operation__name="invoke_agent", gen_ai__agent__name="support"),
+            self.span(3, "chat claude-opus-5-5", parent=2, start=0, seconds=2,
+                      gen_ai__operation__name="chat", gen_ai__request__model="claude-opus-5-5",
+                      gen_ai__usage__input_tokens=1000, gen_ai__usage__output_tokens=500,
+                      gen_ai__input__messages=[{"role": "user", "content": "Where is order 1042?"}],
+                      gen_ai__output__messages=[{"role": "assistant", "content": "checking"}]),
+            self.span(4, "execute_tool lookup_order", parent=2, start=2, seconds=1,
+                      gen_ai__operation__name="execute_tool", gen_ai__tool__name="lookup_order",
+                      gen_ai__tool__call__arguments={"order_id": 1042}, gen_ai__tool__call__result="shipped"),
+            self.span(5, "chat claude-opus-5-5", parent=2, start=3, seconds=2,
+                      gen_ai__operation__name="chat", gen_ai__request__model="claude-opus-5-5",
+                      gen_ai__usage__input_tokens=1200, gen_ai__usage__output_tokens=100),
+        ]
+
+    def test_a_trace_becomes_one_run_with_steps(self):
+        self.assertEqual(self.send(*self.agent_trace()).status_code, 200)
+        (run,) = self.runs()
+        self.assertEqual((run["name"], run["agent"], run["status"]), ("invoke_agent support", "support", "success"))
+        self.assertEqual(run["metadata"], {"recorded": "by opentelemetry", "trace_id": self.TRACE})
+        run = self.run_named("invoke_agent support")
+        self.assertEqual([(s["kind"], s["name"], s["duration_ms"]) for s in run["steps"]], [
+            ("llm", "chat claude-opus-5-5", 2000), ("tool", "lookup_order", 1000), ("llm", "chat claude-opus-5-5", 2000)])
+        first, tool = run["steps"][0], run["steps"][1]
+        self.assertEqual((first["model"], first["input_tokens"], first["output_tokens"], first["cost_usd"]),
+                         ("claude-opus-5-5", 1000, 500, "0.014000"))
+        self.assertEqual(first["input"], [{"role": "user", "content": "Where is order 1042?"}])
+        self.assertEqual((tool["input"], tool["output"]), ({"order_id": 1042}, "shipped"))
+
+    def test_protobuf_and_gzip_are_accepted(self):
+        import gzip
+
+        from google.protobuf.json_format import ParseDict
+        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+        def binary(span):
+            ids = {k: bytes.fromhex(span[k]) for k in ("traceId", "spanId", "parentSpanId") if span[k]}
+            import base64
+            return {**{k: v for k, v in span.items() if k != "parentSpanId" or v},
+                    **{k: base64.b64encode(v).decode() for k, v in ids.items()}}
+
+        message = ParseDict({"resourceSpans": [{"scopeSpans": [{"spans": [binary(s) for s in self.agent_trace()]}]}]},
+                            ExportTraceServiceRequest())
+        response = self.client.post("/otel/v1/traces", gzip.compress(message.SerializeToString()),
+                                    content_type="application/x-protobuf", HTTP_CONTENT_ENCODING="gzip", **self.key)
+        self.assertEqual((response.status_code, response.content, response["Content-Type"]),
+                         (200, b"", "application/x-protobuf"))
+        self.assertEqual(len(self.run_named("invoke_agent support")["steps"]), 3)
+
+    def test_spans_arriving_children_first_fill_in_the_run(self):
+        request, agent, first, tool, second = self.agent_trace()
+        self.send(first, tool)
+        (run,) = self.runs()
+        self.assertEqual((run["status"], run["name"]), ("running", f"trace {self.TRACE[:8]}"))
+        self.send(second, agent)
+        self.send(request)
+        self.send(request)          # an exporter retry changes nothing
+        (run,) = self.runs()
+        self.assertEqual((run["status"], run["name"], run["step_count"]), ("success", "invoke_agent support", 3))
+
+    def test_nested_agents_become_sub_agent_runs(self):
+        spans = self.agent_trace() + [
+            self.span(6, "invoke_agent refunds", parent=4, start=2, seconds=1,
+                      gen_ai__operation__name="invoke_agent", gen_ai__agent__name="refunds"),
+            self.span(7, "chat claude-opus-5-5", parent=6, start=2, seconds=1, gen_ai__operation__name="chat"),
+        ]
+        self.send(*spans)
+        self.assertEqual(len(self.runs()), 2)
+        top = self.client.get("/api/runs/").data["results"]
+        self.assertEqual([r["name"] for r in top], ["invoke_agent support"])
+        child = self.run_named("invoke_agent refunds")
+        parent = self.run_named("invoke_agent support")
+        self.assertEqual(str(child["parent"]), str(parent["id"]))
+        self.assertEqual(child["parent_span"], parent["steps"][1]["span_id"])      # under the tool that called it
+        self.assertEqual((child["agent"], len(child["steps"]), len(parent["steps"])), ("refunds", 1, 3))
+        self.assertEqual([d["name"] for d in parent["descendants"]], ["invoke_agent refunds"])
+
+    def test_a_failed_span_fails_its_step_and_run(self):
+        self.send(
+            self.span(1, "invoke_agent a", error="tool blew up", gen_ai__operation__name="invoke_agent"),
+            self.span(2, "execute_tool charge", parent=1, error="CardDeclined", gen_ai__operation__name="execute_tool"),
+        )
+        run = self.run_named("invoke_agent a")
+        self.assertEqual((run["status"], run["error"], run["steps"][0]["error"]), ("failed", "tool blew up", "CardDeclined"))
+
+    def test_openinference_and_openllmetry_attributes_are_understood(self):
+        self.send(
+            self.span(1, "agent", openinference__span__kind="AGENT"),
+            self.span(2, "ChatAnthropic", parent=1, start=0, openinference__span__kind="LLM", llm__model_name="claude-opus-5-5",
+                      llm__token_count__prompt=10, llm__token_count__completion=5, input__value={"q": "hi"},
+                      output__value="hello"),
+            self.span(3, "search", parent=1, start=1, openinference__span__kind="TOOL", tool__name="search"),
+            self.span(4, "anthropic.chat", parent=1, start=2, llm__request__type="chat",
+                      gen_ai__request__model="claude-opus-5-5", gen_ai__usage__prompt_tokens=7,
+                      gen_ai__prompt__0__content="hi there", gen_ai__completion__0__content="hello back"),
+        )
+        steps = self.run_named("agent")["steps"]
+        self.assertEqual([(s["kind"], s["name"]) for s in steps],
+                         [("llm", "ChatAnthropic"), ("tool", "search"), ("llm", "anthropic.chat")])
+        self.assertEqual((steps[0]["input"], steps[0]["output"], steps[0]["input_tokens"]), ({"q": "hi"}, "hello", 10))
+        self.assertEqual((steps[3 - 1]["input"], steps[2]["output"], steps[2]["input_tokens"]),
+                         ({"0.content": "hi there"}, {"0.content": "hello back"}, 7))
+
+    def test_a_trace_without_agent_spans_is_still_a_run(self):
+        self.send(self.span(1, "POST /chat"), self.span(2, "chat m", parent=1, gen_ai__operation__name="chat"))
+        run = self.run_named("POST /chat")
+        self.assertEqual((run["status"], len(run["steps"])), ("success", 1))
+
+    def test_redaction_applies(self):
+        self.send(self.span(1, "chat m", gen_ai__operation__name="chat",
+                            gen_ai__input__messages=[{"role": "user", "content": "I am dana@example.com"}]))
+        from .models import OtelSpan
+
+        self.assertNotIn("dana@example.com", json.dumps(self.run_named("chat m")["steps"]))
+        self.assertNotIn("dana@example.com", json.dumps(list(OtelSpan.objects.values_list("data", flat=True))))
+        self.project.redact_on_ingest = False
+        self.project.save()
+        self.send(self.span(1, "chat m", trace="1" * 32, gen_ai__operation__name="chat",
+                            gen_ai__input__messages="mail dana@example.com"))
+        self.assertIn("dana@example.com", json.dumps([self.client.get(f"/api/runs/{r['id']}/").data["steps"] for r in self.runs()]))
+
+    def test_keys_other_signals_and_bad_bodies(self):
+        span = self.span(1, "chat m", gen_ai__operation__name="chat")
+        body = {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
+        self.assertEqual(self.client.post("/otel/v1/traces", body, format="json").status_code, 401)
+        self.assertEqual(self.client.post("/otel/v1/traces", body, format="json", HTTP_X_AGENTDEBUG_KEY="adb_no").status_code, 401)
+        self.assertEqual(self.runs(), [])
+        bearer = self.client.post("/otel/v1/traces", body, format="json", HTTP_AUTHORIZATION=f"Bearer {self.project.api_key}")
+        in_path = self.client.post(f"/otel/{self.project.api_key}/v1/traces", body, format="json")
+        self.assertEqual((bearer.status_code, in_path.status_code, len(self.runs())), (200, 200, 1))
+        self.assertEqual(self.client.post("/otel/v1/metrics", {"resourceMetrics": []}, format="json", **self.key).status_code, 200)
+        garbage = self.client.post("/otel/v1/traces", b"\xff\xff not protobuf", content_type="application/x-protobuf", **self.key)
+        self.assertEqual(garbage.status_code, 400)
+
+    def test_members_only(self):
+        self.send(*self.agent_trace())
+        other = get_user_model().objects.create_user("outsider", password="pw-for-tests")
+        self.client.force_authenticate(other)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_bare_twin_of_a_model_call_is_not_counted_twice(self):
+        call = dict(parent=1, start=0, seconds=2, gen_ai__request__model="claude-opus-5-5",
+                    gen_ai__usage__input_tokens=900, gen_ai__usage__output_tokens=40)
+        self.send(
+            self.span(1, "invoke_agent a", seconds=9, gen_ai__operation__name="invoke_agent"),
+            self.span(2, "anthropic.chat", gen_ai__input__messages=[{"role": "user", "content": "hi"}], **call),
+            self.span(3, "anthropic.messages.create", **call),
+            # Same numbers but later and not overlapping: a real second call.
+            self.span(4, "anthropic.messages.create", **{**call, "start": 5}),
+        )
+        run = self.run_named("invoke_agent a")
+        self.assertEqual([s["name"] for s in run["steps"]], ["anthropic.chat", "anthropic.messages.create"])
+        self.assertEqual(run["total_tokens"], 1880)

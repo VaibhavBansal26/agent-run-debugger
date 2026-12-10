@@ -86,6 +86,12 @@ export function ProjectCard({
               <code className="mt-1 block rounded bg-panel px-2 py-1 font-mono break-all text-foreground">
                 {backendUrl}/proxy/{project.api_key}
               </code>
+              <p className="mt-2">Already emitting OpenTelemetry traces: add these to the agent&apos;s environment.</p>
+              <code className="mt-1 block rounded bg-panel px-2 py-1 font-mono break-all text-foreground">
+                OTEL_EXPORTER_OTLP_ENDPOINT={backendUrl}/otel
+                <br />
+                OTEL_EXPORTER_OTLP_HEADERS=x-agentdebug-key={project.api_key}
+              </code>
             </div>
           )}
         </div>
