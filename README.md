@@ -50,7 +50,7 @@ Install the package in your agent's project and set two variables (the key
 comes from the Projects page):
 
 ```bash
-pip install "agent-run-debugger @ git+https://github.com/VaibhavBansal26/agentdebug-python"
+pip install agent-run-debugger
 export AGENTDEBUG_URL=http://127.0.0.1:8000
 export AGENTDEBUG_KEY=adb_...
 ```

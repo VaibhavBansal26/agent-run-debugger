@@ -5,7 +5,11 @@ requires-python = ">=3.13"
 [[package]]
 name = "agent-run-debugger"
 version = "0.1.0"
-source = { git = "https://github.com/VaibhavBansal26/agentdebug-python#5c5e2145688f2f2ba6b14f399e96b213a20f3ae5" }
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d7/61/91011b69322a8d46980761477c24d9ef628205137d23019a6d35baafadd9/agent_run_debugger-0.1.0.tar.gz", hash = "sha256:1b27ffc1ba1313de54e919b0d5f67e0aca0a1785c32046d60a05c4f30811cc46", size = 24079, upload-time = "2026-12-10T05:40:42.739Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/29/59/6908a35dd7b3ea2483b75566ada202b062fdbfa99f2f71b528b262661c1b/agent_run_debugger-0.1.0-py3-none-any.whl", hash = "sha256:5b37181c7fc6d01f5f071199a3ff7812731dac4dbbe16f2ca27d8f34e72069e8", size = 17501, upload-time = "2026-12-10T05:40:41.836Z" },
+]
 
 [[package]]
 name = "annotated-types"
@@ -84,7 +88,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "agent-run-debugger", git = "https://github.com/VaibhavBansal26/agentdebug-python" }]
+dev = [{ name = "agent-run-debugger", specifier = ">=0.1.0" }]
 
 [[package]]
 name = "django"

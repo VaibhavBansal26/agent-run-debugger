@@ -12,8 +12,5 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "agent-run-debugger",
+    "agent-run-debugger>=0.1.0",
 ]
-
-[tool.uv.sources]
-agent-run-debugger = { git = "https://github.com/VaibhavBansal26/agentdebug-python" }
