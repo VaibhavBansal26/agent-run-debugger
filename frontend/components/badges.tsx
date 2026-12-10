@@ -27,3 +27,24 @@ export function KindBadge({ kind }: { kind: Step["kind"] }) {
     </span>
   );
 }
+
+// One colour per agent label, picked by hashing the label so it is stable
+// across pages. Colour only helps tell agents apart; the label is always shown.
+const agentStyle = [
+  "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  "bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300",
+  "bg-teal-500/15 text-teal-700 dark:text-teal-300",
+  "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
+  "bg-lime-500/15 text-lime-700 dark:text-lime-300",
+];
+
+export function AgentBadge({ agent }: { agent: string }) {
+  let hash = 0;
+  for (const char of agent) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-xs ${agentStyle[hash % agentStyle.length]}`}>
+      {agent}
+    </span>
+  );
+}

@@ -120,7 +120,7 @@ class ExplainTests(SignedInTestCase):
         )
         explanation, model = explain_run(self.run, client=client)
         sent = client.beta.messages.create.call_args.kwargs
-        self.assertEqual((explanation, model), ({"summary": "ok"}, "claude-opus-5-5"))
+        self.assertEqual((explanation, model), ({"summary": "ok", "culprit_run_id": None}, "claude-opus-5-5"))
         self.assertIn("x" * 5000, sent["messages"][0]["content"])
         self.assertEqual(sent["model"], "claude-opus-5-5")
 
@@ -308,3 +308,119 @@ class PermissionTests(SignedInTestCase):
         base = f"/api/projects/{self.mine.id}/members/"
         self.assertEqual(self.client.post(base, {"username": "ghost"}, format="json").status_code, 400)
         self.assertEqual(self.client.post(base, {"username": "other", "role": "admin"}, format="json").status_code, 400)
+
+
+class MultiAgentTests(SignedInTestCase):
+    """orchestrator -> researcher (from step span s1) -> fetcher; plus a loose writer."""
+
+    def setUp(self):
+        super().setUp()
+        self.project = Project.objects.create(name="agents")
+        self.join(self.project)
+        self.auth = {"HTTP_AUTHORIZATION": f"Bearer {self.project.api_key}"}
+        self.top = self.new_run("orchestrate", agent="orchestrator")
+        self.add_step(self.top, name="delegate", span_id="s1", agent="orchestrator")
+        self.researcher = self.new_run("research", agent="researcher", parent_run_id=self.top, parent_span="s1")
+        self.add_step(self.researcher, name="search", span_id="s2", error="TimeoutError: no answer", cost_usd="0.5")
+        self.fetcher = self.new_run("fetch", agent="fetcher", parent_run_id=self.researcher, parent_span="s2")
+        self.writer = self.new_run("write", agent="writer", parent_run_id=self.top)
+
+    def new_run(self, name, **extra):
+        response = self.client.post("/api/ingest/runs/", {"name": name, **extra}, format="json", **self.auth)
+        self.assertEqual(response.status_code, 201, response.data)
+        return response.data["id"]
+
+    def add_step(self, run_id, **step):
+        body = {"kind": "tool", **step}
+        self.assertEqual(
+            self.client.post(f"/api/ingest/runs/{run_id}/steps/", body, format="json", **self.auth).status_code, 201
+        )
+
+    def test_list_shows_top_level_runs_with_child_count(self):
+        results = self.client.get("/api/runs/").data["results"]
+        self.assertEqual([(r["name"], r["child_count"], r["agent"]) for r in results], [("orchestrate", 2, "orchestrator")])
+        self.assertEqual(self.client.get("/api/runs/?all=1").data["count"], 4)
+        self.assertEqual(self.client.get("/api/runs/?all=1&agent=writer").data["count"], 1)
+
+    def test_detail_returns_the_whole_tree_with_links(self):
+        data = self.client.get(f"/api/runs/{self.top}/").data
+        self.assertIsNone(data["parent_run"])
+        self.assertEqual(data["steps"][0]["span_id"], "s1")
+        tree = {run["name"]: run for run in data["descendants"]}
+        self.assertEqual(set(tree), {"research", "fetch", "write"})
+        self.assertEqual((str(tree["research"]["parent"]), tree["research"]["parent_span"]), (self.top, "s1"))
+        self.assertEqual(str(tree["fetch"]["parent"]), self.researcher)
+        self.assertEqual(tree["write"]["parent_span"], "")
+        self.assertEqual(tree["research"]["steps"][0]["error"], "TimeoutError: no answer")
+        self.assertEqual(tree["research"]["total_cost_usd"], "0.500000")
+
+    def test_child_detail_names_its_parent(self):
+        data = self.client.get(f"/api/runs/{self.researcher}/").data
+        self.assertEqual(data["parent_run"], {"id": self.top, "name": "orchestrate", "agent": "orchestrator"})
+        self.assertEqual([run["name"] for run in data["descendants"]], ["fetch"])
+
+    def test_parent_must_be_in_the_same_project(self):
+        other = Project.objects.create(name="other")
+        response = self.client.post(
+            "/api/ingest/runs/", {"name": "x", "parent_run_id": self.top}, format="json",
+            HTTP_AUTHORIZATION=f"Bearer {other.api_key}",
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_trace_nests_sub_agents_under_the_step_that_started_them(self):
+        import json
+
+        from .explain import build_trace
+        from .models import Run
+        from .views import descendants_of
+
+        top = Run.objects.get(pk=self.top)
+        trace = json.loads(build_trace(top, descendants_of(top)))
+        research = trace["steps"][0]["sub_agent_runs"][0]
+        self.assertEqual((research["run_id"], research["agent"]), (self.researcher, "researcher"))
+        self.assertEqual(research["steps"][0]["sub_agent_runs"][0]["name"], "fetch")
+        self.assertEqual(trace["sub_agent_runs_not_tied_to_a_step"][0]["name"], "write")
+
+    def test_explain_can_blame_a_sub_agent_step_and_rejects_unknown_runs(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from .explain import explain_run
+        from .models import Run
+        from .views import descendants_of
+
+        top = Run.objects.get(pk=self.top)
+
+        def ask(run_id):
+            client = MagicMock()
+            client.beta.messages.create.return_value = SimpleNamespace(
+                stop_reason="end_turn", model="m",
+                content=[SimpleNamespace(type="text", text=json.dumps({"culprit_run_id": run_id, "culprit_step": 0}))],
+            )
+            explanation, _ = explain_run(top, client=client, descendants=descendants_of(top))
+            sent = client.beta.messages.create.call_args.kwargs["messages"][0]["content"]
+            self.assertIn("TimeoutError: no answer", sent)
+            return explanation["culprit_run_id"]
+
+        self.assertEqual(ask(self.researcher), self.researcher)
+        self.assertEqual(ask("not-a-run-in-this-tree"), self.top)
+
+    def test_activity_in_a_sub_agent_notifies_every_run_above_it(self):
+        # Notifications are delivered on commit, which a test transaction never
+        # reaches, so check the ones that were queued.
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from .stream import channel_for
+        from .models import Run
+
+        with CaptureQueriesContext(connection) as queries:
+            self.add_step(self.fetcher, name="deep step")  # two levels below the top run
+        sent = [q["sql"] for q in queries if "pg_notify" in q["sql"]]
+        channel = {name: channel_for(Run.objects.get(pk=pk).pk) for name, pk in
+                   [("fetcher", self.fetcher), ("researcher", self.researcher), ("top", self.top)]}
+        self.assertEqual(len(sent), 3)
+        self.assertTrue(channel["fetcher"] in sent[0] and "'tree'" not in sent[0])
+        self.assertTrue(channel["researcher"] in sent[1] and "'tree'" in sent[1])
+        self.assertTrue(channel["top"] in sent[2] and "'tree'" in sent[2])

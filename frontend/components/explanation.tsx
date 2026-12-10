@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useTransition } from "react";
 import { explainRun } from "@/app/actions";
 import type { RunDetail } from "@/lib/api";
@@ -9,6 +10,10 @@ export function ExplanationPanel({ run }: { run: RunDetail }) {
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const explanation = run.explanation;
+  const culpritRun =
+    explanation?.culprit_run_id && explanation.culprit_run_id !== run.id
+      ? run.descendants.find((child) => child.id === explanation.culprit_run_id)
+      : undefined;
 
   function ask(regenerate: boolean) {
     setError(null);
@@ -51,6 +56,14 @@ export function ExplanationPanel({ run }: { run: RunDetail }) {
               <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-xs text-amber-700 dark:text-amber-300">
                 step {explanation.culprit_step}
               </span>{" "}
+              {culpritRun && (
+                <>
+                  of sub-agent{" "}
+                  <Link href={`/runs/${culpritRun.id}`} className="font-medium underline">
+                    {culpritRun.agent || culpritRun.name}
+                  </Link>{" "}
+                </>
+              )}
               is where it started.
             </p>
           )}
@@ -68,7 +81,8 @@ export function ExplanationPanel({ run }: { run: RunDetail }) {
       ) : (
         !error && (
           <p className="mt-2 text-sm text-zinc-500">
-            Sends this run&apos;s full trace to Claude and stores the answer with the run.
+            Sends this run&apos;s full trace{run.descendants.length > 0 && ", including its sub-agent runs,"} to
+            Claude and stores the answer with the run.
           </p>
         )
       )}

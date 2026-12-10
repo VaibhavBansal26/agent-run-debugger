@@ -27,6 +27,8 @@ export type Step = {
   cost_usd: string;
   duration_ms: number;
   started_at: string;
+  agent: string;
+  span_id: string;
 };
 
 export type RunSummary = {
@@ -42,20 +44,28 @@ export type RunSummary = {
   total_tokens: number;
   total_cost_usd: string;
   total_duration_ms: number;
+  agent: string;
+  parent: string | null; // id of the run that started this one
+  parent_span: string; // span_id of the step it was started from, if known
+  child_count: number;
 };
+
+/** A run with its steps: one node of a multi-agent tree. */
+export type RunNode = RunSummary & { input: unknown; output: unknown; steps: Step[] };
 
 export type Explanation = {
   summary: string;
+  culprit_run_id?: string | null; // absent on explanations written before sub-agents existed
   culprit_step: number | null;
   root_cause: string;
   evidence: string[];
   suggested_fix: string;
 };
 
-export type RunDetail = RunSummary & {
-  input: unknown;
-  output: unknown;
-  steps: Step[];
+export type RunDetail = RunNode & {
+  /** Every sub-agent run below this one, at any depth. */
+  descendants: RunNode[];
+  parent_run: { id: string; name: string; agent: string } | null;
   explanation: Explanation | null;
   explanation_model: string;
   explained_at: string | null;

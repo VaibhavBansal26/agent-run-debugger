@@ -9,6 +9,7 @@ timeline per run and a side-by-side diff of two runs.
 - `sdk/agentdebug.py` small Python client, standard library only
 - `examples/sample_agent.py` scripted agent that produces three sample runs
 - `examples/claude_agent.py` real Claude agent, recorded automatically
+- `examples/multi_agent.py` scripted orchestrator with sub-agents (free to run)
 
 ## Run it
 
@@ -77,6 +78,37 @@ real API, so it needs Anthropic credentials and is billed to your account.
 
 SDK tests (offline): `cd backend && uv run python -m unittest discover -s ../sdk -p "test_*.py"`
 
+### Several agents
+
+A run started while another run is open becomes that run's **sub-agent run**.
+The run page shows the whole tree: each sub-agent run sits, expandable, under
+the orchestrator step that started it, and Explain reads the whole tree, so it
+can name a step inside a sub-agent as the cause of the orchestrator's failure.
+
+```python
+from agentdebug import as_agent, handoff, in_run
+
+with debug.run("plan trip", agent="orchestrator") as run:
+    with run.step("tool", "delegate research"):
+        with debug.run("find flights", agent="researcher"):   # sub-agent run
+            ...
+        pool.submit(in_run(research), topic)     # keep the open run in a thread
+        ticket = handoff()                       # plain JSON; send it to another service
+    with as_agent("critic"):                     # same run, steps labelled "critic"
+        claude.messages.create(...)
+```
+
+- **Another process or service:** send it `handoff()` and start its run there
+  with `client.run(..., parent=ticket)`. Both sides need the same project key.
+- **Threads** do not inherit the open run; wrap the function with `in_run`.
+  asyncio tasks inherit it without help.
+- `parent=False` forces a separate top-level run.
+- The run list shows top-level runs only (`/api/runs/?all=1` lists every run).
+- A tree is cut off at 200 sub-agent runs.
+
+Try it: `python3 examples/multi_agent.py --api-key "$KEY" --scenario all`
+(add `--pace 3` and open the running run to watch the tree fill in).
+
 ### Watching a run live
 
 Open a run while its agent is still working and steps appear as they are
@@ -121,7 +153,7 @@ Ingest (header `Authorization: Bearer <project api key>`):
 
 | Method | Path | Body |
 |---|---|---|
-| POST | `/api/ingest/runs/` | `{name, input?, metadata?}` → `{id}` |
+| POST | `/api/ingest/runs/` | `{name, input?, metadata?, agent?, parent_run_id?, parent_span?}` → `{id}` |
 | POST | `/api/ingest/runs/<id>/steps/` | one step or a list of steps |
 | POST | `/api/ingest/runs/<id>/finish/` | `{status: success\|failed, output?, error?}` |
 
@@ -133,11 +165,11 @@ Read (header `Authorization: Token <token>`):
 
 | Method | Path |
 |---|---|
-| GET | `/api/runs/?status=&project=&q=` |
-| GET | `/api/runs/<id>/` |
+| GET | `/api/runs/?status=&project=&q=&agent=&all=1` (top-level runs unless `all=1`) |
+| GET | `/api/runs/<id>/` (includes `descendants`: every sub-agent run below it, with steps) |
 | GET | `/api/runs/<a>/diff/<b>/` |
 | POST | `/api/runs/<id>/explain/` (body `{regenerate?: true}`) |
-| GET | `/api/runs/<id>/events/?after=<index>` (server-sent events: `step`, then `done`) |
+| GET | `/api/runs/<id>/events/?after=<index>` (server-sent events: `step`, `tree` when a sub-agent run below changes, then `done`) |
 | GET, POST | `/api/projects/` (POST body `{name}`) |
 | POST | `/api/projects/<id>/members/` (owners; body `{username, role?: owner\|member}`) |
 | DELETE | `/api/projects/<id>/members/<user id>/` (owners, or yourself to leave) |

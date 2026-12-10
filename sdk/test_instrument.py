@@ -17,7 +17,7 @@ import anthropic
 import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agentdebug import Client, instrument, tool  # noqa: E402
+from agentdebug import Client, as_agent, handoff, in_run, instrument, tool  # noqa: E402
 
 MESSAGE = {
     "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
@@ -55,7 +55,7 @@ class FakeDebug(Client):
 
     def __init__(self, fail=False):
         super().__init__("http://debugger.invalid", "key")
-        self.posts, self.fail = [], fail
+        self.posts, self.fail, self.created = [], fail, 0
 
     def _post(self, path, body):
         if self.fail:
@@ -63,7 +63,11 @@ class FakeDebug(Client):
         # Round-trip through JSON exactly as the real client would send it.
         from agentdebug import _json_default
         self.posts.append((path, json.loads(json.dumps(body, default=_json_default))))
-        return {"id": "run-1"}
+        self.created += path == "runs/"
+        return {"id": f"run-{self.created}"}
+
+    def runs(self):
+        return [body for path, body in self.posts if path == "runs/"]
 
     def steps(self):
         return [body for path, body in self.posts if path.endswith("/steps/")]
@@ -267,6 +271,94 @@ class ToolTests(unittest.TestCase):
 
         self.assertEqual(add(1, 2), 3)
         self.assertEqual(debug.posts, [])
+
+
+class MultiAgentTests(unittest.TestCase):
+    def test_nested_run_links_to_the_open_step(self):
+        debug = FakeDebug()
+        with debug.run("orchestrate", agent="orchestrator") as top:
+            with top.step("tool", "delegate") as step:
+                with debug.run("research", agent="researcher") as child:
+                    with child.step("tool", "search"):
+                        pass
+        orchestrate, research = debug.runs()
+        self.assertNotIn("parent_run_id", orchestrate)
+        self.assertEqual((research["parent_run_id"], research["parent_span"]), ("run-1", step.span_id))
+        search, delegate = debug.steps()
+        self.assertEqual((search["agent"], delegate["agent"]), ("researcher", "orchestrator"))
+        self.assertEqual(delegate["span_id"], step.span_id)
+        paths = [path for path, _ in debug.posts]
+        self.assertIn("runs/run-2/steps/", paths)   # the sub-agent's step went to its own run
+        self.assertIn("runs/run-1/steps/", paths)
+
+    def test_sub_agent_step_is_not_tied_to_a_step_of_its_parent(self):
+        debug = FakeDebug()
+        with debug.run("top") as top:
+            with top.step("tool", "delegate"):
+                with debug.run("child"):
+                    with debug.run("grandchild"):
+                        pass
+        self.assertEqual(debug.runs()[2]["parent_run_id"], "run-2")
+        self.assertEqual(debug.runs()[2]["parent_span"], "")
+
+    def test_parent_false_and_other_projects_stay_separate(self):
+        debug, other = FakeDebug(), FakeDebug()
+        other.api_key = "another-project"
+        with debug.run("top"):
+            with debug.run("detached", parent=False):
+                pass
+            with other.run("elsewhere"):
+                pass
+        self.assertNotIn("parent_run_id", debug.runs()[1])
+        self.assertNotIn("parent_run_id", other.runs()[0])
+
+    def test_handoff_ticket_attaches_a_remote_run(self):
+        debug, remote = FakeDebug(), FakeDebug()
+        self.assertIsNone(handoff())
+        with debug.run("top") as top:
+            with top.step("tool", "call service") as step:
+                ticket = json.loads(json.dumps(handoff()))  # survives being sent as JSON
+        with remote.run("remote work", agent="pricing", parent=ticket):
+            pass
+        self.assertEqual(remote.runs()[0]["parent_run_id"], "run-1")
+        self.assertEqual(remote.runs()[0]["parent_span"], step.span_id)
+
+    def test_threads_lose_the_run_unless_wrapped(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        debug = FakeDebug()
+
+        @tool
+        def work(n):
+            return n * 2
+
+        with ThreadPoolExecutor(max_workers=2) as pool, debug.run("top"):
+            pool.submit(work, 1).result()
+            self.assertEqual(debug.steps(), [])
+            self.assertEqual(pool.submit(in_run(work), 2).result(), 4)
+            with as_agent("worker"):
+                pool.submit(in_run(work), 3).result()
+        self.assertEqual([(s["input"], s["agent"]) for s in debug.steps()], [({"n": 2}, ""), ({"n": 3}, "worker")])
+
+    def test_as_agent_labels_steps_in_a_shared_run(self):
+        debug = FakeDebug()
+        client = claude(debug)
+
+        @tool
+        def lookup(x):
+            return x
+
+        with debug.run("shared", agent="orchestrator"):
+            client.messages.create(**ASK)
+            with as_agent("researcher"):
+                client.messages.create(**ASK)
+                lookup(1)
+                with debug.run("sub"):       # the label carries to a run started here
+                    lookup(2)                # but not onto the sub-agent's own label
+            lookup(3)
+        self.assertEqual([s["agent"] for s in debug.steps()],
+                         ["orchestrator", "researcher", "researcher", "researcher", "orchestrator"])
+        self.assertEqual(debug.runs()[1]["agent"], "researcher")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,14 @@ Or record Claude calls automatically (needs the `anthropic` package):
 
     @tool                                   # recorded as a "tool" step
     def lookup_order(order_id): ...
+
+Several agents:
+
+    with client.run("plan trip", agent="orchestrator"):
+        with client.run("find flights", agent="researcher"):   # a sub-agent run,
+            ...                                                # linked to its parent
+        pool.submit(in_run(worker), ...)     # keep the open run in another thread
+        send_to_other_service(handoff())     # there: client.run(..., parent=ticket)
 """
 
 import contextvars
@@ -22,11 +30,20 @@ import inspect
 import json
 import time
 import urllib.request
+import uuid
 import warnings
 from datetime import datetime, timezone
 
 # The run that instrumented calls and @tool functions record into.
 _current_run: "contextvars.ContextVar[Run | None]" = contextvars.ContextVar("agentdebug_run", default=None)
+# The step that is open right now; a sub-agent run started inside it is shown under it.
+_current_step: "contextvars.ContextVar[Step | None]" = contextvars.ContextVar("agentdebug_step", default=None)
+# Label set with `as_agent(...)`, for agents that share one run.
+_current_agent: "contextvars.ContextVar[str | None]" = contextvars.ContextVar("agentdebug_agent", default=None)
+
+
+def _agent_label(run) -> str:
+    return _current_agent.get() or (run.agent if run is not None else "") or ""
 
 
 def _json_default(value):
@@ -59,25 +76,50 @@ class Client:
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read())
 
-    def run(self, name: str, input=None, metadata=None) -> "Run":
-        created = self._post("runs/", {"name": name, "input": input, "metadata": metadata or {}})
-        return Run(self, created["id"])
+    def run(self, name: str, input=None, metadata=None, agent: str = "", parent=None) -> "Run":
+        """Start a run. `agent` labels whose run it is.
+
+        Started while another run of the same project is open, it becomes that
+        run's sub-agent run, shown under the step that is open at that moment.
+        `parent` overrides this: a ticket from `handoff()` (for a sub-agent in
+        another process), a Run, or False to force a top-level run.
+        """
+        agent = agent or _current_agent.get() or ""
+        body = {"name": name, "input": input, "metadata": metadata or {}, "agent": agent}
+        if parent is None:
+            current = _current_run.get()
+            if current is not None and current.client.api_key == self.api_key:
+                parent = handoff()
+        elif isinstance(parent, Run):
+            parent = {"run_id": parent.id, "span_id": ""}
+        if parent:
+            body["parent_run_id"] = parent["run_id"]
+            body["parent_span"] = parent.get("span_id") or ""
+        created = self._post("runs/", body)
+        return Run(self, created["id"], agent)
 
 
 class Run:
-    def __init__(self, client: Client, run_id: str):
+    def __init__(self, client: Client, run_id: str, agent: str = ""):
         self.client = client
         self.id = run_id
+        self.agent = agent
         self.output = None
 
-    def step(self, kind: str, name: str, input=None, model: str = "") -> "Step":
-        return Step(self, kind, name, input, model)
+    def step(self, kind: str, name: str, input=None, model: str = "", agent: str = "") -> "Step":
+        return Step(self, kind, name, input, model, agent)
 
     def __enter__(self):
         self._token = _current_run.set(self)
+        # Steps of the run that started this one are not this run's steps, and
+        # an `as_agent` label from outside does not apply inside a sub-agent.
+        self._step_token = _current_step.set(None)
+        self._agent_token = _current_agent.set(None)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        _current_agent.reset(self._agent_token)
+        _current_step.reset(self._step_token)
         _current_run.reset(self._token)
         body = {"status": "failed" if exc else "success", "output": self.output}
         if exc:
@@ -87,9 +129,13 @@ class Run:
 
 
 class Step:
-    def __init__(self, run: Run, kind: str, name: str, input, model: str):
+    def __init__(self, run: Run, kind: str, name: str, input, model: str, agent: str = ""):
         self.run = run
-        self.body = {"kind": kind, "name": name, "input": input, "model": model}
+        self.span_id = uuid.uuid4().hex
+        self.body = {
+            "kind": kind, "name": name, "input": input, "model": model,
+            "agent": agent or _agent_label(run), "span_id": self.span_id,
+        }
         self.output = None
 
     def usage(self, input_tokens: int = 0, output_tokens: int = 0, cost_usd: float = 0.0):
@@ -100,15 +146,78 @@ class Step:
     def __enter__(self):
         self.body["started_at"] = datetime.now(timezone.utc).isoformat()
         self._t0 = time.perf_counter()
+        self._token = _current_step.set(self)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        _current_step.reset(self._token)
         self.body["duration_ms"] = int((time.perf_counter() - self._t0) * 1000)
         self.body["output"] = self.output
         if exc:
             self.body["error"] = f"{exc_type.__name__}: {exc}"
         self.run.client._post(f"runs/{self.run.id}/steps/", self.body)
         return False
+
+
+# ---------------------------------------------------------------------------
+# Several agents
+# ---------------------------------------------------------------------------
+
+
+class as_agent:
+    """Label the steps recorded inside this block, for agents that share a run.
+
+        with as_agent("researcher"):
+            claude.messages.create(...)     # step labelled "researcher"
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __enter__(self):
+        self._token = _current_agent.set(self.name)
+        return self
+
+    def __exit__(self, *exc_info):
+        _current_agent.reset(self._token)
+        return False
+
+
+def handoff():
+    """A small dict naming the open run and step, or None outside a run.
+
+    Send it to a sub-agent in another process or service (it is plain JSON) and
+    pass it there as `client.run(..., parent=ticket)`. That run is then shown
+    under this step. Both sides must use the same project's API key.
+    """
+    run = _current_run.get()
+    if run is None:
+        return None
+    step = _current_step.get()
+    return {"run_id": run.id, "span_id": step.span_id if step is not None else ""}
+
+
+def in_run(function):
+    """Wrap a function so it keeps the run, step and agent label that are open
+    now when it is called later in another thread.
+
+        pool.submit(in_run(research), topic)
+
+    Threads do not inherit these by themselves; asyncio tasks do.
+    """
+    captured = (_current_run.get(), _current_step.get(), _current_agent.get())
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        variables = (_current_run, _current_step, _current_agent)
+        tokens = [variable.set(value) for variable, value in zip(variables, captured)]
+        try:
+            return function(*args, **kwargs)
+        finally:
+            for variable, token in zip(variables, tokens):
+                variable.reset(token)
+
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -221,9 +330,11 @@ class _Recorder:
         # one requested (aliases, refusal fallbacks).
         model = message.get("model") or self.kwargs.get("model") or ""
         prompt_tokens, output_tokens, cost = _usage_numbers(model, message.get("usage"))
+        run = _current_run.get()
         body = {
             "kind": "llm",
             "name": self.method_name,
+            "agent": _agent_label(run),
             "model": str(model),
             "input": {key: value for key, value in self.kwargs.items() if key != "model"},
             "output": (
@@ -238,12 +349,13 @@ class _Recorder:
             "duration_ms": int((time.perf_counter() - self.t0) * 1000),
             "started_at": self.started_at,
         }
-        run = _current_run.get()
         if run is not None:
             run.client._post(f"runs/{run.id}/steps/", body)
             return
         # No run is open: give this call a run of its own.
-        created = self.debug_client._post("runs/", {"name": self.method_name, "input": body["input"]})
+        created = self.debug_client._post(
+            "runs/", {"name": self.method_name, "input": body["input"], "agent": body["agent"]}
+        )
         self.debug_client._post(f"runs/{created['id']}/steps/", body)
         self.debug_client._post(
             f"runs/{created['id']}/finish/",

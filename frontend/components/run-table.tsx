@@ -59,6 +59,9 @@ export function RunTable({ runs }: { runs: RunSummary[] }) {
                   </Link>
                   <div className="font-mono text-xs text-zinc-500">
                     {run.project} · {run.id.slice(0, 8)}
+                    {run.agent && ` · ${run.agent}`}
+                    {run.child_count > 0 &&
+                      ` · ${run.child_count} sub-agent ${run.child_count === 1 ? "run" : "runs"}`}
                   </div>
                   {run.error && (
                     <div className="mt-0.5 max-w-md truncate text-xs text-red-600 dark:text-red-400">

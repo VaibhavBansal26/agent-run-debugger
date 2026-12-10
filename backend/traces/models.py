@@ -54,6 +54,12 @@ class Run(models.Model):
     output = models.JSONField(null=True, blank=True)
     error = models.TextField(blank=True)
     metadata = models.JSONField(default=dict, blank=True)
+    # Multi-agent: a sub-agent's run points at the run that started it and, when
+    # known, at the step it was started from (that step's span_id). The step is
+    # stored only when it ends, so the link is by span id, not by row.
+    parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.CASCADE, related_name="children")
+    parent_span = models.CharField(max_length=64, blank=True)
+    agent = models.CharField(max_length=100, blank=True)
     started_at = models.DateTimeField(auto_now_add=True)
     ended_at = models.DateTimeField(null=True, blank=True)
     # Written by Claude on request; see traces/explain.py for the shape.
@@ -87,6 +93,8 @@ class Step(models.Model):
     output_tokens = models.PositiveIntegerField(default=0)
     cost_usd = models.DecimalField(max_digits=12, decimal_places=6, default=0)
     duration_ms = models.PositiveIntegerField(default=0)
+    agent = models.CharField(max_length=100, blank=True)
+    span_id = models.CharField(max_length=64, blank=True)
     started_at = models.DateTimeField()
 
     class Meta:

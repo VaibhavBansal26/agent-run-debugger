@@ -3,7 +3,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Max, Q, Sum
+from django.db.models import Count, IntegerField, Max, OuterRef, Q, Subquery, Sum
 from django.db.models.functions import Coalesce
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
@@ -38,6 +38,15 @@ def runs_with_totals():
         + Coalesce(Sum("steps__output_tokens"), 0),
         total_cost_usd=Coalesce(Sum("steps__cost_usd"), 0, output_field=Step._meta.get_field("cost_usd")),
         total_duration_ms=Coalesce(Sum("steps__duration_ms"), 0),
+        # A subquery, because a second join would multiply the step sums above.
+        child_count=Coalesce(
+            Subquery(
+                Run.objects.filter(parent=OuterRef("pk")).order_by().values("parent")
+                .annotate(n=Count("pk")).values("n"),
+                output_field=IntegerField(),
+            ),
+            0,
+        ),
     ).order_by("-started_at")  # Meta.ordering is dropped once the query groups
 
 
@@ -47,6 +56,23 @@ def runs_with_totals():
 def visible_runs(user):
     """Runs in projects the user belongs to. Everything the read API serves goes through this."""
     return runs_with_totals().filter(project__memberships__user=user)
+
+
+MAX_TREE_RUNS = 200
+
+
+def descendants_of(run):
+    """Every sub-agent run below `run`, breadth first, with totals and steps.
+    Capped so a runaway tree cannot produce an unbounded response."""
+    found, level = [], [run.pk]
+    while level and len(found) < MAX_TREE_RUNS:
+        children = list(
+            runs_with_totals().filter(parent_id__in=level).order_by("started_at")
+            .prefetch_related("steps")[: MAX_TREE_RUNS - len(found)]
+        )
+        found += children
+        level = [child.pk for child in children]
+    return found
 
 
 def membership_or_404(user, project_id, owner_only=False):
@@ -124,6 +150,10 @@ class RunListView(generics.ListAPIView):
             qs = qs.filter(project__name=params["project"])
         if params.get("q"):
             qs = qs.filter(Q(name__icontains=params["q"]) | Q(error__icontains=params["q"]))
+        if params.get("agent"):
+            qs = qs.filter(agent=params["agent"])
+        if not params.get("all"):
+            qs = qs.filter(parent__isnull=True)  # sub-agent runs appear inside their parent
         return qs
 
 
@@ -131,7 +161,12 @@ class RunDetailView(generics.RetrieveAPIView):
     serializer_class = RunDetailSerializer
 
     def get_queryset(self):
-        return visible_runs(self.request.user).prefetch_related("steps")
+        return visible_runs(self.request.user).select_related("parent").prefetch_related("steps")
+
+    def retrieve(self, request, *args, **kwargs):
+        run = self.get_object()
+        serializer = self.get_serializer(run, context={"descendants": descendants_of(run)})
+        return Response(serializer.data)
 
 
 class RunEventsView(APIView):
@@ -187,7 +222,7 @@ class RunExplainView(APIView):
             return Response({"detail": "This run is still in progress."}, status=409)
         if run.explanation is None or request.data.get("regenerate"):
             try:
-                run.explanation, run.explanation_model = explain_run(run)
+                run.explanation, run.explanation_model = explain_run(run, descendants=descendants_of(run))
             except ExplainError as error:
                 return Response({"detail": str(error)}, status=error.status)
             run.explained_at = timezone.now()
@@ -303,7 +338,13 @@ class IngestRunCreateView(IngestView):
     def post(self, request):
         serializer = RunCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        run = serializer.save(project=self.project)
+        parent_id = serializer.validated_data.pop("parent_run_id", None)
+        if parent_id and not Run.objects.filter(pk=parent_id, project=self.project).exists():
+            return Response({"detail": "The parent run is not in this project."}, status=400)
+        with transaction.atomic():
+            run = serializer.save(project=self.project, parent_id=parent_id)
+            if parent_id:
+                notify_run(run.pk)  # an open page for the parent shows the new sub-agent
         return Response({"id": str(run.id)}, status=status.HTTP_201_CREATED)
 
 
@@ -335,6 +376,7 @@ class IngestRunFinishView(IngestView):
         run = get_object_or_404(Run, pk=pk, project=self.project)
         serializer = RunFinishSerializer(run, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        serializer.save(ended_at=timezone.now())
-        notify_run(run.pk)
+        with transaction.atomic():
+            serializer.save(ended_at=timezone.now())
+            notify_run(run.pk)
         return Response({"id": str(run.id), "status": run.status})
