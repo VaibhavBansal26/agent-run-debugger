@@ -59,6 +59,12 @@ export async function addMember(projectId: number, _previous: string | null, for
   return error;
 }
 
+export async function setRedaction(projectId: number, on: boolean): Promise<string | null> {
+  const error = await mutate("PATCH", `projects/${projectId}/`, { redact_on_ingest: on });
+  if (!error) refresh();
+  return error;
+}
+
 export async function removeMember(projectId: number, userId: number): Promise<string | null> {
   const error = await mutate("DELETE", `projects/${projectId}/members/${userId}/`);
   if (!error) refresh();

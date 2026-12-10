@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useState, useTransition } from "react";
-import { addMember, createProject, removeMember } from "@/app/actions";
+import { addMember, createProject, removeMember, setRedaction } from "@/app/actions";
 import type { Project } from "@/lib/api";
 
 const input = "rounded-md border border-line bg-transparent px-2.5 py-1.5 text-sm";
@@ -35,6 +35,13 @@ export function ProjectCard({ project, me }: { project: Project; me: string }) {
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [removing, startRemoving] = useTransition();
   const [showKey, setShowKey] = useState(false);
+  const [redactError, setRedactError] = useState<string | null>(null);
+  const [savingRedaction, startSavingRedaction] = useTransition();
+
+  function toggleRedaction(on: boolean) {
+    setRedactError(null);
+    startSavingRedaction(async () => setRedactError(await setRedaction(project.id, on)));
+  }
 
   function remove(userId: number) {
     setRemoveError(null);
@@ -64,6 +71,26 @@ export function ProjectCard({ project, me }: { project: Project; me: string }) {
           </div>
         </div>
       )}
+
+      <div className="mt-4 text-xs font-medium uppercase tracking-wide text-zinc-500">Customer data</div>
+      <label className="mt-1 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-1"
+          checked={project.redact_on_ingest}
+          disabled={!isOwner || savingRedaction}
+          onChange={(event) => toggleRedaction(event.target.checked)}
+        />
+        <span>
+          Redact customer data and secrets before storing runs
+          <span className="block text-xs text-zinc-500">
+            Masks emails, phone numbers, card numbers, API keys and fields such as address or
+            password in new runs. Names and addresses written in free text are not detected.
+            {!isOwner && " Only an owner can change this."}
+          </span>
+        </span>
+      </label>
+      <ErrorNote message={redactError} />
 
       <div className="mt-4 text-xs font-medium uppercase tracking-wide text-zinc-500">Members</div>
       <ul className="mt-1 divide-y divide-line text-sm">

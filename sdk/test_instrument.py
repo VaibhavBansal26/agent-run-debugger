@@ -17,7 +17,7 @@ import anthropic
 import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agentdebug import Client, as_agent, handoff, in_run, instrument, tool  # noqa: E402
+from agentdebug import Client, Redactor, as_agent, handoff, in_run, instrument, tool  # noqa: E402
 
 MESSAGE = {
     "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
@@ -53,16 +53,14 @@ STREAM = sse(
 class FakeDebug(Client):
     """Captures what would be posted to the debugger."""
 
-    def __init__(self, fail=False):
-        super().__init__("http://debugger.invalid", "key")
+    def __init__(self, fail=False, redact=False):
+        super().__init__("http://debugger.invalid", "key", redact=redact)
         self.posts, self.fail, self.created = [], fail, 0
 
-    def _post(self, path, body):
+    def _send(self, path, data):
         if self.fail:
             raise ConnectionError("debugger is down")
-        # Round-trip through JSON exactly as the real client would send it.
-        from agentdebug import _json_default
-        self.posts.append((path, json.loads(json.dumps(body, default=_json_default))))
+        self.posts.append((path, json.loads(data)))  # exactly what would go over the wire
         self.created += path == "runs/"
         return {"id": f"run-{self.created}"}
 
@@ -359,6 +357,86 @@ class MultiAgentTests(unittest.TestCase):
         self.assertEqual([s["agent"] for s in debug.steps()],
                          ["orchestrator", "researcher", "researcher", "researcher", "orchestrator"])
         self.assertEqual(debug.runs()[1]["agent"], "researcher")
+
+
+class RedactionTests(unittest.TestCase):
+    SAMPLE = {
+        "customer": {"firstName": "Dana", "email": "dana@example.com", "id": 4417,
+                     "shippingAddress": {"street": "12 Elm Rd", "zip": "90210"}},
+        "message": "I'm dana.k+shop@mail.co.uk, call +44 20 7946 0958 or (415) 555-0132. "
+                   "Card 4242 4242 4242 4242, SSN 078-05-1120.",
+        "order": {"order_id": 1042, "tracking": "JD0146000355", "placed": "2026-12-09 23:52:11",
+                  "run": "5bb6f4e6-0d9c-4362-b0fe-29882d18ad7c", "big_id": "1234567890123456"},
+        "llm": {"max_tokens": 16000, "api_key": "sk-ant-abcdefghijklmnopqrstuv",
+                "headers": "Authorization: Bearer abcdefghijklmnop1234"},
+        "flags": {"password": "", "token": None, "has_card": True, "discard": "keep", "name": "Aero 14"},
+    }
+
+    def test_builtin_rules(self):
+        out = Redactor()(self.SAMPLE)
+        self.assertEqual(out["customer"], {"firstName": "[redacted]", "email": "[redacted]", "id": 4417,
+                                           "shippingAddress": "[redacted]"})
+        self.assertEqual(out["message"], "I'm [email], call [phone] or [phone]. Card [card], SSN [ssn].")
+        self.assertEqual(out["order"], self.SAMPLE["order"])        # ids, dates and tracking numbers survive
+        self.assertEqual(out["llm"], {"max_tokens": 16000, "api_key": "[redacted]",
+                                      "headers": "Authorization: Bearer [secret]"})
+        self.assertEqual(out["flags"], self.SAMPLE["flags"])        # empty values and look-alike keys survive
+        self.assertEqual(self.SAMPLE["customer"]["email"], "dana@example.com")  # the original is untouched
+
+    def test_custom_rules(self):
+        custom = Redactor(keys=["tracking"], allow=["email"], patterns=[(r"JD\d+", "[parcel]")])
+        self.assertEqual(custom({"tracking": "x", "email": "a@b.co", "note": "parcel JD0146"}),
+                         {"tracking": "[redacted]", "email": "[email]", "note": "parcel [parcel]"})
+        only_mine = Redactor(keys=["notes"], builtin=False)
+        self.assertEqual(only_mine({"notes": "x", "email": "a@b.co"}), {"notes": "[redacted]", "email": "a@b.co"})
+
+    def test_sdk_and_backend_copies_agree(self):
+        from traces.redact import Redactor as BackendRedactor
+        self.assertEqual(Redactor()(self.SAMPLE), BackendRedactor()(self.SAMPLE))
+
+    def test_client_redacts_runs_steps_and_claude_calls_before_sending(self):
+        debug = FakeDebug(redact=True)
+        client = claude(debug)
+
+        @tool
+        def lookup_customer(email):
+            return {"email": email, "phone": "+1 415 555 0132", "tier": "gold"}
+
+        with debug.run("support for dana@example.com", input={"message": "I am dana@example.com"},
+                       metadata={"customer_email": "dana@example.com", "ticket": 77}) as run:
+            lookup_customer("dana@example.com")
+            client.messages.create(**{**ASK, "messages": [{"role": "user", "content": "mail dana@example.com"}]})
+            run.output = {"reply": "Sent to dana@example.com"}
+        sent = json.dumps(debug.posts)
+        created = debug.runs()[0]
+        self.assertEqual(created["name"], "support for dana@example.com")   # names are never redacted
+        self.assertEqual(created["input"], {"message": "I am [email]"})
+        self.assertEqual(created["metadata"], {"customer_email": "[redacted]", "ticket": 77})
+        tool_step, llm_step = debug.steps()
+        self.assertEqual(tool_step["input"], {"email": "[redacted]"})
+        self.assertEqual(tool_step["output"], {"email": "[redacted]", "phone": "[redacted]", "tier": "gold"})
+        self.assertEqual(llm_step["input"]["messages"][0]["content"], "mail [email]")
+        self.assertEqual(llm_step["output"]["content"][0]["text"], "Hello there")
+        self.assertEqual(sent.count("dana@example.com"), 1)   # only in the run's name
+
+    def test_errors_are_redacted_and_off_by_default(self):
+        debug = FakeDebug(redact=True)
+        with self.assertRaises(ValueError):
+            with debug.run("r") as run:
+                with run.step("tool", "t"):
+                    raise ValueError("no account for dana@example.com")
+        self.assertEqual(debug.steps()[0]["error"], "ValueError: no account for [email]")
+        self.assertEqual(debug.posts[-1][1]["error"], "ValueError: no account for [email]")
+        plain = FakeDebug()
+        with plain.run("r", input="dana@example.com"):
+            pass
+        self.assertEqual(plain.runs()[0]["input"], "dana@example.com")
+
+    def test_a_function_can_be_the_redactor(self):
+        debug = FakeDebug(redact=lambda value: "hidden")
+        with debug.run("r", input={"a": 1}):
+            pass
+        self.assertEqual(debug.runs()[0]["input"], "hidden")
 
 
 if __name__ == "__main__":

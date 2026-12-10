@@ -109,6 +109,48 @@ with debug.run("plan trip", agent="orchestrator") as run:
 Try it: `python3 examples/multi_agent.py --api-key "$KEY" --scenario all`
 (add `--pace 3` and open the running run to watch the tree fill in).
 
+### Redacting customer data
+
+Runs hold whatever your agent saw: prompts, tool results, errors. Redaction
+masks customer data and secrets in a run's and step's input, output, error
+and metadata. There are two places to do it, and you can use both.
+
+**In your agent, before anything is sent** (the data never leaves your process):
+
+```python
+debug = Client(url, key, redact=True)                              # built-in rules
+debug = Client(url, key, redact=Redactor(keys=["notes"], allow=["email"],
+                                         patterns=[(r"ORD-\d+", "[order]")]))
+```
+
+**On the server, before anything is stored:** each project has a "Redact
+customer data" setting on the Projects page, which owners can change. It is on
+for new projects and off for projects created before this feature.
+
+What the built-in rules mask:
+
+- by key name: the value under keys such as `email`, `phone`,
+  `shippingAddress`, `first_name`, `password`, `api_key`, `card_number`,
+  `ssn` becomes `[redacted]`;
+- by pattern, inside any text: email addresses, card numbers (checksum
+  verified), phone numbers (with `+` or in 3-3-4 form), US social security
+  numbers and API keys become `[email]`, `[card]`, `[phone]`, `[ssn]`,
+  `[secret]`.
+
+What they do not:
+
+- names, street addresses or anything else written in free text
+  ("send it to Dana at 12 Elm Road");
+- the names of runs, steps and agents, so keep customer data out of those;
+- phone numbers written as a bare run of digits, which look like order numbers;
+- runs stored before redaction was on. To mask those, run
+  `uv run python manage.py redact_existing <project>` to see what would
+  change, then add `--apply`. That overwrites the stored values for good and
+  removes stored explanations of the changed runs.
+
+Redaction cannot be undone, and a redacted value is also what Explain sends
+to Claude and what a diff compares.
+
 ### Watching a run live
 
 Open a run while its agent is still working and steps appear as they are
@@ -172,6 +214,7 @@ Read (header `Authorization: Token <token>`):
 | GET | `/api/runs/<id>/events/?after=<index>` (server-sent events: `step`, `tree` when a sub-agent run below changes, then `done`) |
 | GET, POST | `/api/projects/` (POST body `{name}`) |
 | POST | `/api/projects/<id>/members/` (owners; body `{username, role?: owner\|member}`) |
+| PATCH | `/api/projects/<id>/` (owners; body `{redact_on_ingest: true\|false}`) |
 | DELETE | `/api/projects/<id>/members/<user id>/` (owners, or yourself to leave) |
 
 Every read path returns only what the signed-in user's projects contain.

@@ -20,6 +20,7 @@ from rest_framework.views import APIView
 from .diff import diff_runs
 from .explain import ExplainError, explain_run
 from .models import Project, ProjectMembership, Run, Step
+from .redact import Redactor
 from .stream import notify_run, run_events
 from .serializers import (
     RunCreateSerializer,
@@ -247,6 +248,7 @@ def project_payload(membership):
         "name": project.name,
         "role": membership.role,
         "run_count": project.runs.count(),
+        "redact_on_ingest": project.redact_on_ingest,
         # The key lets an agent write runs into the project, so only owners see it.
         "api_key": project.api_key if is_owner else None,
         "members": [
@@ -278,6 +280,19 @@ class ProjectListView(APIView):
         except IntegrityError:
             return Response({"detail": "A project with that name already exists."}, status=400)
         return Response(project_payload(membership), status=status.HTTP_201_CREATED)
+
+
+class ProjectDetailView(APIView):
+    """PATCH {redact_on_ingest}: an owner changes a project's settings."""
+
+    def patch(self, request, project_id):
+        membership = membership_or_404(request.user, project_id, owner_only=True)
+        value = request.data.get("redact_on_ingest")
+        if not isinstance(value, bool):
+            return Response({"detail": "redact_on_ingest must be true or false."}, status=400)
+        membership.project.redact_on_ingest = value
+        membership.project.save(update_fields=["redact_on_ingest"])
+        return Response(project_payload(membership))
 
 
 class ProjectMemberListView(APIView):
@@ -319,6 +334,10 @@ class ProjectMemberView(APIView):
 
 # ---- Ingest API (used by agents, needs a project API key) ----
 
+REDACTOR = Redactor()
+# The parts of a run or step that hold what the agent saw and said.
+PAYLOAD_FIELDS = ("input", "output", "error", "metadata")
+
 
 class IngestView(APIView):
     authentication_classes = []
@@ -333,11 +352,20 @@ class IngestView(APIView):
             raise AuthenticationFailed("Missing or invalid project API key.")
         self.project = project
 
+    def redacted(self, data: dict) -> dict:
+        """Mask the payload fields of a run or step if this project asks for it."""
+        if self.project.redact_on_ingest:
+            for field in PAYLOAD_FIELDS:
+                if data.get(field) is not None:
+                    data[field] = REDACTOR(data[field])
+        return data
+
 
 class IngestRunCreateView(IngestView):
     def post(self, request):
         serializer = RunCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        self.redacted(serializer.validated_data)
         parent_id = serializer.validated_data.pop("parent_run_id", None)
         if parent_id and not Run.objects.filter(pk=parent_id, project=self.project).exists():
             return Response({"detail": "The parent run is not in this project."}, status=400)
@@ -361,6 +389,7 @@ class IngestStepsView(IngestView):
             next_index = 0 if last is None else last + 1
             steps = []
             for item in serializer.validated_data:
+                self.redacted(item)
                 item.setdefault("started_at", timezone.now())
                 if "index" not in item:
                     item["index"] = next_index
@@ -376,6 +405,7 @@ class IngestRunFinishView(IngestView):
         run = get_object_or_404(Run, pk=pk, project=self.project)
         serializer = RunFinishSerializer(run, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        self.redacted(serializer.validated_data)
         with transaction.atomic():
             serializer.save(ended_at=timezone.now())
             notify_run(run.pk)

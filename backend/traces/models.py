@@ -13,6 +13,9 @@ def generate_api_key() -> str:
 class Project(models.Model):
     name = models.CharField(max_length=200, unique=True)
     api_key = models.CharField(max_length=64, unique=True, default=generate_api_key)
+    # Mask customer data and secrets in everything this project's agents send,
+    # before it is stored (see traces/redact.py). On for new projects.
+    redact_on_ingest = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

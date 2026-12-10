@@ -177,6 +177,7 @@ export type Project = {
   name: string;
   role: "owner" | "member";
   run_count: number;
+  redact_on_ingest: boolean;
   api_key: string | null; // only owners receive it
   members: Member[];
 };
@@ -184,7 +185,7 @@ export type Project = {
 export const listProjects = async () => (await get<Project[]>("projects/")) ?? [];
 
 /** Sends a change to the backend. Returns an error message, or null on success. */
-export async function mutate(method: "POST" | "DELETE", path: string, body?: object) {
+export async function mutate(method: "POST" | "PATCH" | "DELETE", path: string, body?: object) {
   let response: Response;
   try {
     response = await fetch(`${API_URL}/api/${path}`, {

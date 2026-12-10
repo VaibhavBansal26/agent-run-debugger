@@ -424,3 +424,74 @@ class MultiAgentTests(SignedInTestCase):
         self.assertTrue(channel["fetcher"] in sent[0] and "'tree'" not in sent[0])
         self.assertTrue(channel["researcher"] in sent[1] and "'tree'" in sent[1])
         self.assertTrue(channel["top"] in sent[2] and "'tree'" in sent[2])
+
+
+class RedactionTests(SignedInTestCase):
+    SECRET = {"email": "dana@example.com", "note": "call (415) 555-0132", "order_id": 7}
+    MASKED = {"email": "[redacted]", "note": "call [phone]", "order_id": 7}
+
+    def setUp(self):
+        super().setUp()
+        self.project = Project.objects.create(name="shop")
+        self.join(self.project)
+        self.auth = {"HTTP_AUTHORIZATION": f"Bearer {self.project.api_key}"}
+
+    def send_run(self):
+        post = lambda path, body: self.client.post(f"/api/ingest/{path}", body, format="json", **self.auth)
+        run_id = post("runs/", {"name": "for dana@example.com", "input": self.SECRET,
+                                "metadata": {"customer_email": "dana@example.com"}}).data["id"]
+        post(f"runs/{run_id}/steps/", [{"kind": "tool", "name": "t", "input": self.SECRET, "output": self.SECRET,
+                                        "error": "no account for dana@example.com"}])
+        post(f"runs/{run_id}/finish/", {"status": "failed", "output": self.SECRET, "error": "dana@example.com"})
+        return self.client.get(f"/api/runs/{run_id}/").data
+
+    def test_new_projects_redact_everything_they_store(self):
+        self.assertTrue(self.project.redact_on_ingest)
+        run = self.send_run()
+        self.assertEqual((run["input"], run["output"], run["error"]), (self.MASKED, self.MASKED, "[email]"))
+        self.assertEqual(run["metadata"], {"customer_email": "[redacted]"})
+        step = run["steps"][0]
+        self.assertEqual((step["input"], step["output"]), (self.MASKED, self.MASKED))
+        self.assertEqual(step["error"], "no account for [email]")
+        self.assertEqual(run["name"], "for dana@example.com")  # names are left alone
+
+    def test_owner_can_turn_it_off_and_member_cannot(self):
+        url = f"/api/projects/{self.project.id}/"
+        self.assertEqual(self.client.patch(url, {"redact_on_ingest": "no"}, format="json").status_code, 400)
+        response = self.client.patch(url, {"redact_on_ingest": False}, format="json")
+        self.assertEqual((response.status_code, response.data["redact_on_ingest"]), (200, False))
+        self.assertEqual(self.send_run()["input"], self.SECRET)
+
+        ProjectMembership.objects.filter(project=self.project).update(role="member")
+        self.assertEqual(self.client.patch(url, {"redact_on_ingest": True}, format="json").status_code, 403)
+        outsider = Project.objects.create(name="not mine")
+        self.assertEqual(
+            self.client.patch(f"/api/projects/{outsider.id}/", {"redact_on_ingest": False}, format="json").status_code,
+            404,
+        )
+
+    def test_redact_existing_reports_then_overwrites(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        from .models import Run
+
+        self.project.redact_on_ingest = False
+        self.project.save()
+        run_id = self.send_run()["id"]
+        Run.objects.filter(pk=run_id).update(explanation={"summary": "dana@example.com did it"})
+
+        out = StringIO()
+        call_command("redact_existing", "shop", stdout=out)
+        self.assertIn("Would redact 1 steps and 1 runs", out.getvalue())
+        self.assertEqual(self.client.get(f"/api/runs/{run_id}/").data["input"], self.SECRET)
+
+        call_command("redact_existing", "shop", "--apply", stdout=out)
+        run = self.client.get(f"/api/runs/{run_id}/").data
+        self.assertEqual((run["input"], run["steps"][0]["output"]), (self.MASKED, self.MASKED))
+        self.assertIsNone(run["explanation"])
+
+        out = StringIO()
+        call_command("redact_existing", "shop", stdout=out)
+        self.assertIn("Would redact 0 steps and 0 runs", out.getvalue())
