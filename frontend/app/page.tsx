@@ -50,7 +50,9 @@ export default async function Page({
         <RunTable runs={results} />
       ) : (
         <p className="rounded-lg border border-dashed border-line p-8 text-center text-sm text-zinc-500">
-          No runs match. Send some with <code className="font-mono">examples/sample_agent.py</code>.
+          No runs to show. You only see runs from projects you belong to:{" "}
+          <Link href="/projects" className="underline">create a project</Link> to get an API key for
+          your agent, or ask an owner to add you to theirs.
         </p>
       )}
     </div>

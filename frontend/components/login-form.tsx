@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useActionState } from "react";
 import { login } from "@/app/actions";
 
@@ -29,6 +30,10 @@ export function LoginForm() {
       >
         {pending ? "Signing in…" : "Sign in"}
       </button>
+      <p className="text-center text-sm text-zinc-500">
+        No account?{" "}
+        <Link href="/signup" className="underline">Create one</Link>
+      </p>
     </form>
   );
 }

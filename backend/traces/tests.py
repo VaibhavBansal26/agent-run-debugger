@@ -3,7 +3,7 @@ from rest_framework.test import APITestCase
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 
-from .models import Project
+from .models import Project, ProjectMembership
 
 
 class SignedInTestCase(APITestCase):
@@ -11,11 +11,15 @@ class SignedInTestCase(APITestCase):
         self.user = get_user_model().objects.create_user("tester", password="pw-for-tests")
         self.client.force_authenticate(self.user)
 
+    def join(self, project, role="owner", user=None):
+        ProjectMembership.objects.create(project=project, user=user or self.user, role=role)
+
 
 class IngestAndReadTests(SignedInTestCase):
     def setUp(self):
         super().setUp()
         self.project = Project.objects.create(name="test")
+        self.join(self.project)
         self.auth = {"HTTP_AUTHORIZATION": f"Bearer {self.project.api_key}"}
 
     def make_run(self, outputs):
@@ -75,6 +79,7 @@ class ExplainTests(SignedInTestCase):
         from .models import Run
 
         project = Project.objects.create(name="test")
+        self.join(project)
         self.run = Run.objects.create(project=project, name="r", status="failed", error="boom")
 
     def explain(self, **body):
@@ -154,6 +159,7 @@ class AuthTests(APITestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
         self.assertEqual(self.client.get("/api/auth/me/").data, {"username": "ana"})
         self.assertEqual(self.client.get("/api/runs/").status_code, 200)
+        self.assertEqual(self.client.get("/api/projects/").status_code, 200)
         self.assertEqual(self.client.post("/api/auth/logout/").status_code, 204)
         self.assertEqual(self.client.get("/api/runs/").status_code, 401)
 
@@ -169,6 +175,7 @@ class EventStreamTests(SignedInTestCase):
     def setUp(self):
         super().setUp()
         self.project = Project.objects.create(name="p")
+        self.join(self.project)
         self.auth = {"HTTP_AUTHORIZATION": f"Bearer {self.project.api_key}"}
 
     def events(self, run_id, after=-1):
@@ -194,3 +201,110 @@ class EventStreamTests(SignedInTestCase):
         run_id = self.finished_run(1)
         self.client.force_authenticate(None)
         self.assertEqual(self.client.get(f"/api/runs/{run_id}/events/").status_code, 401)
+
+
+class SignupTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+
+    def signup(self, username="newbie", password="a-long-unusual-phrase"):
+        return self.client.post("/api/auth/signup/", {"username": username, "password": password}, format="json")
+
+    def test_signup_returns_a_working_token_and_no_projects(self):
+        Project.objects.create(name="someone elses")
+        response = self.signup()
+        self.assertEqual(response.status_code, 201)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {response.data['token']}")
+        self.assertEqual(self.client.get("/api/auth/me/").data, {"username": "newbie"})
+        self.assertEqual(self.client.get("/api/projects/").data, [])
+        self.assertEqual(self.client.get("/api/runs/").data["count"], 0)
+
+    def test_weak_password_and_taken_username_are_rejected(self):
+        self.assertEqual(self.signup(password="12345").status_code, 400)
+        self.assertEqual(self.signup().status_code, 201)
+        taken = self.signup()
+        self.assertEqual((taken.status_code, taken.data["detail"]), (400, "That username is taken."))
+
+    def test_signup_can_be_turned_off(self):
+        with self.settings(ALLOW_SIGNUP=False):
+            self.assertEqual(self.signup().status_code, 403)
+        self.assertFalse(get_user_model().objects.exists())
+
+    def test_signup_is_rate_limited(self):
+        codes = [self.signup(username=f"u{i}").status_code for i in range(6)]
+        self.assertEqual(codes[-1], 429)
+
+
+class PermissionTests(SignedInTestCase):
+    """`tester` owns project mine; `other` owns project theirs."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = get_user_model().objects.create_user("other", password="pw-for-tests")
+        self.mine = Project.objects.create(name="mine")
+        self.theirs = Project.objects.create(name="theirs")
+        self.join(self.mine)
+        self.join(self.theirs, user=self.other)
+        self.my_run = self.mine.runs.create(name="mine", status="failed")
+        self.their_run = self.theirs.runs.create(name="theirs", status="failed")
+
+    def test_run_list_shows_only_my_projects(self):
+        names = [run["name"] for run in self.client.get("/api/runs/").data["results"]]
+        self.assertEqual(names, ["mine"])
+
+    def test_other_projects_runs_are_not_found_on_every_endpoint(self):
+        theirs, mine = self.their_run.id, self.my_run.id
+        for method, path in [
+            ("get", f"/api/runs/{theirs}/"),
+            ("get", f"/api/runs/{theirs}/events/"),
+            ("post", f"/api/runs/{theirs}/explain/"),
+            ("get", f"/api/runs/{theirs}/diff/{mine}/"),
+            ("get", f"/api/runs/{mine}/diff/{theirs}/"),
+        ]:
+            self.assertEqual(getattr(self.client, method)(path).status_code, 404, path)
+        self.assertEqual(self.client.get(f"/api/runs/{mine}/").status_code, 200)
+
+    def test_project_list_hides_other_projects_and_shows_key_to_owner_only(self):
+        self.join(self.theirs, role="member")
+        projects = {p["name"]: p for p in self.client.get("/api/projects/").data}
+        self.assertEqual(set(projects), {"mine", "theirs"})
+        self.assertEqual(projects["mine"]["api_key"], self.mine.api_key)
+        self.assertIsNone(projects["theirs"]["api_key"])
+        self.assertEqual(projects["theirs"]["role"], "member")
+
+    def test_creating_a_project_makes_me_its_owner(self):
+        response = self.client.post("/api/projects/", {"name": "fresh"}, format="json")
+        self.assertEqual((response.status_code, response.data["role"]), (201, "owner"))
+        self.assertTrue(response.data["api_key"].startswith("adb_"))
+        duplicate = self.client.post("/api/projects/", {"name": "fresh"}, format="json")
+        self.assertEqual(duplicate.status_code, 400)
+
+    def test_owner_adds_member_who_then_sees_runs(self):
+        added = self.client.post(f"/api/projects/{self.mine.id}/members/", {"username": "other"}, format="json")
+        self.assertEqual(added.status_code, 200)
+        self.assertEqual([m["username"] for m in added.data["members"]], ["tester", "other"])
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(f"/api/runs/{self.my_run.id}/").status_code, 200)
+
+    def test_member_cannot_add_or_remove_others_but_can_leave(self):
+        self.join(self.theirs, role="member")
+        base = f"/api/projects/{self.theirs.id}/members/"
+        self.assertEqual(self.client.post(base, {"username": "tester", "role": "owner"}, format="json").status_code, 403)
+        self.assertEqual(self.client.delete(f"{base}{self.other.id}/").status_code, 403)
+        self.assertEqual(self.client.delete(f"{base}{self.user.id}/").status_code, 204)
+        self.assertEqual(self.client.get(f"/api/runs/{self.their_run.id}/").status_code, 404)
+
+    def test_outsider_cannot_touch_members_and_learns_nothing(self):
+        base = f"/api/projects/{self.theirs.id}/members/"
+        self.assertEqual(self.client.post(base, {"username": "tester"}, format="json").status_code, 404)
+        self.assertEqual(self.client.delete(f"{base}{self.other.id}/").status_code, 404)
+
+    def test_last_owner_cannot_be_removed(self):
+        response = self.client.delete(f"/api/projects/{self.mine.id}/members/{self.user.id}/")
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(ProjectMembership.objects.filter(project=self.mine, user=self.user).exists())
+
+    def test_unknown_username_and_bad_role_are_rejected(self):
+        base = f"/api/projects/{self.mine.id}/members/"
+        self.assertEqual(self.client.post(base, {"username": "ghost"}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(base, {"username": "other", "role": "admin"}, format="json").status_code, 400)

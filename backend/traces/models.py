@@ -1,6 +1,7 @@
 import secrets
 import uuid
 
+from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 
@@ -16,6 +17,27 @@ class Project(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class ProjectMembership(models.Model):
+    """Who may see a project's runs. Owners may also manage members and see the API key."""
+
+    class Role(models.TextChoices):
+        OWNER = "owner"
+        MEMBER = "member"
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="memberships")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="project_memberships")
+    role = models.CharField(max_length=10, choices=Role.choices, default=Role.MEMBER)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["project", "user"], name="one_membership_per_user_and_project")
+        ]
+
+    def __str__(self):
+        return f"{self.user} is {self.role} of {self.project}"
 
 
 class Run(models.Model):

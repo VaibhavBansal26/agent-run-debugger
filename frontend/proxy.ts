@@ -11,8 +11,8 @@ const SESSION_COOKIE = "session";
  */
 export function proxy(request: NextRequest) {
   const signedIn = request.cookies.has(SESSION_COOKIE);
-  const onLogin = request.nextUrl.pathname === "/login";
-  if (!signedIn && !onLogin) return NextResponse.redirect(new URL("/login", request.url));
+  const isPublic = ["/login", "/signup"].includes(request.nextUrl.pathname);
+  if (!signedIn && !isPublic) return NextResponse.redirect(new URL("/login", request.url));
   return NextResponse.next();
 }
 

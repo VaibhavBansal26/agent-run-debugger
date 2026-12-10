@@ -32,13 +32,14 @@ password to `backend/.dev-credentials` (not committed):
 cd backend && uv run python manage.py seed_dev_user
 ```
 
-For a named account with your own password, use `uv run python manage.py createsuperuser`.
+Or create your own account on the UI's "Create one" link (`/signup`).
 
-Create a project, then send sample runs with its key:
+Create a project, then send sample runs with its key. `--owner` makes that
+user an owner, so the project's runs show up for them:
 
 ```bash
 cd backend
-KEY=$(uv run python manage.py create_project demo)
+KEY=$(uv run python manage.py create_project demo --owner dev)
 python3 ../examples/sample_agent.py --api-key "$KEY" --scenario all
 ```
 
@@ -102,6 +103,18 @@ export ANTHROPIC_API_KEY=...   # or sign in with: ant auth login
 
 Tests: `cd backend && uv run python manage.py test`
 
+### Accounts and project permissions
+
+- Anyone who can reach the app can create an account at `/signup`. Set
+  `ALLOW_SIGNUP=0` in `backend/.env` to turn that off.
+- A user sees only the runs of projects they belong to. A new account belongs
+  to none.
+- The **Projects** page lets you create a project (you become its owner).
+  Owners can add or remove members by username and see the project's API key.
+  Members can view runs and request explanations, and can leave.
+- A project always keeps at least one owner. A run in a project you are not in
+  answers 404, the same as a run that does not exist.
+
 ## API
 
 Ingest (header `Authorization: Bearer <project api key>`):
@@ -113,7 +126,8 @@ Ingest (header `Authorization: Bearer <project api key>`):
 | POST | `/api/ingest/runs/<id>/finish/` | `{status: success\|failed, output?, error?}` |
 
 Sign-in: `POST /api/auth/login/` with `{username, password}` returns `{token}`;
-`POST /api/auth/logout/` deletes it; `GET /api/auth/me/`.
+`POST /api/auth/signup/` takes the same body and creates the account first;
+`POST /api/auth/logout/` deletes the token; `GET /api/auth/me/`.
 
 Read (header `Authorization: Token <token>`):
 
@@ -124,8 +138,13 @@ Read (header `Authorization: Token <token>`):
 | GET | `/api/runs/<a>/diff/<b>/` |
 | POST | `/api/runs/<id>/explain/` (body `{regenerate?: true}`) |
 | GET | `/api/runs/<id>/events/?after=<index>` (server-sent events: `step`, then `done`) |
+| GET, POST | `/api/projects/` (POST body `{name}`) |
+| POST | `/api/projects/<id>/members/` (owners; body `{username, role?: owner\|member}`) |
+| DELETE | `/api/projects/<id>/members/<user id>/` (owners, or yourself to leave) |
+
+Every read path returns only what the signed-in user's projects contain.
 
 ## Not built yet
 
-- Sign-up, password reset and per-project permissions (every signed-in user sees every project).
+- Password reset, email verification, invitations for people without an account, deleting or renaming a project, rotating an API key.
 - Date partitioning of the steps table, background jobs, production settings.

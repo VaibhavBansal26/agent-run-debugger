@@ -1,12 +1,17 @@
-from django.db import transaction
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Max, Q, Sum
 from django.db.models.functions import Coalesce
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
+from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -14,7 +19,7 @@ from rest_framework.views import APIView
 
 from .diff import diff_runs
 from .explain import ExplainError, explain_run
-from .models import Project, Run, Step
+from .models import Project, ProjectMembership, Run, Step
 from .stream import notify_run, run_events
 from .serializers import (
     RunCreateSerializer,
@@ -37,6 +42,51 @@ def runs_with_totals():
 
 
 # ---- Sign-in ----
+
+
+def visible_runs(user):
+    """Runs in projects the user belongs to. Everything the read API serves goes through this."""
+    return runs_with_totals().filter(project__memberships__user=user)
+
+
+def membership_or_404(user, project_id, owner_only=False):
+    """The user's membership of a project. Non-members get 404, so project ids do not leak."""
+    membership = get_object_or_404(ProjectMembership, project_id=project_id, user=user)
+    if owner_only and membership.role != ProjectMembership.Role.OWNER:
+        raise PermissionDenied("Only a project owner can do this.")
+    return membership
+
+
+class SignupView(APIView):
+    """POST {username, password} -> {token}. The new account belongs to no project."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "signup"
+
+    def post(self, request):
+        if not settings.ALLOW_SIGNUP:
+            return Response({"detail": "Sign-up is turned off."}, status=403)
+        username = str(request.data.get("username") or "").strip()
+        password = str(request.data.get("password") or "")
+        User = get_user_model()
+        user = User(username=username)
+        try:
+            User.username_validator(username)
+            if not username or len(username) > 150:
+                raise ValidationError("Enter a username of up to 150 characters.")
+            validate_password(password, user)
+        except ValidationError as error:
+            return Response({"detail": " ".join(error.messages)}, status=400)
+        user.set_password(password)
+        try:
+            with transaction.atomic():
+                user.save()
+        except IntegrityError:
+            return Response({"detail": "That username is taken."}, status=400)
+        token = Token.objects.create(user=user)
+        return Response({"token": token.key}, status=status.HTTP_201_CREATED)
 
 
 class LoginView(ObtainAuthToken):
@@ -66,7 +116,7 @@ class RunListView(generics.ListAPIView):
     serializer_class = RunListSerializer
 
     def get_queryset(self):
-        qs = runs_with_totals()
+        qs = visible_runs(self.request.user)
         params = self.request.query_params
         if params.get("status"):
             qs = qs.filter(status=params["status"])
@@ -81,14 +131,14 @@ class RunDetailView(generics.RetrieveAPIView):
     serializer_class = RunDetailSerializer
 
     def get_queryset(self):
-        return runs_with_totals().prefetch_related("steps")
+        return visible_runs(self.request.user).prefetch_related("steps")
 
 
 class RunEventsView(APIView):
     """Server-sent events: steps after ?after=<index>, then `done` when the run ends."""
 
     def get(self, request, pk):
-        get_object_or_404(Run, pk=pk)
+        get_object_or_404(visible_runs(request.user), pk=pk)
         try:
             after = int(request.query_params.get("after", -1))
         except ValueError:
@@ -101,8 +151,8 @@ class RunEventsView(APIView):
 
 class RunDiffView(APIView):
     def get(self, request, pk, other_pk):
-        run_a = get_object_or_404(runs_with_totals(), pk=pk)
-        run_b = get_object_or_404(runs_with_totals(), pk=other_pk)
+        run_a = get_object_or_404(visible_runs(request.user), pk=pk)
+        run_b = get_object_or_404(visible_runs(request.user), pk=other_pk)
         first, rows = diff_runs(list(run_a.steps.all()), list(run_b.steps.all()))
         return Response(
             {
@@ -130,7 +180,9 @@ class RunExplainView(APIView):
     """
 
     def post(self, request, pk):
-        run = get_object_or_404(Run.objects.prefetch_related("steps"), pk=pk)
+        run = get_object_or_404(
+            Run.objects.filter(project__memberships__user=request.user).prefetch_related("steps"), pk=pk
+        )
         if run.status == Run.Status.RUNNING:
             return Response({"detail": "This run is still in progress."}, status=409)
         if run.explanation is None or request.data.get("regenerate"):
@@ -147,6 +199,87 @@ class RunExplainView(APIView):
                 "explained_at": run.explained_at,
             }
         )
+
+
+# ---- Projects and members ----
+
+
+def project_payload(membership):
+    project = membership.project
+    is_owner = membership.role == ProjectMembership.Role.OWNER
+    return {
+        "id": project.id,
+        "name": project.name,
+        "role": membership.role,
+        "run_count": project.runs.count(),
+        # The key lets an agent write runs into the project, so only owners see it.
+        "api_key": project.api_key if is_owner else None,
+        "members": [
+            {"user_id": m.user_id, "username": m.user.get_username(), "role": m.role}
+            for m in project.memberships.select_related("user").order_by("created_at")
+        ],
+    }
+
+
+class ProjectListView(APIView):
+    def get(self, request):
+        memberships = (
+            ProjectMembership.objects.filter(user=request.user)
+            .select_related("project")
+            .order_by("project__name")
+        )
+        return Response([project_payload(m) for m in memberships])
+
+    def post(self, request):
+        name = str(request.data.get("name") or "").strip()
+        if not name or len(name) > 200:
+            return Response({"detail": "Enter a project name of up to 200 characters."}, status=400)
+        try:
+            with transaction.atomic():
+                project = Project.objects.create(name=name)
+                membership = ProjectMembership.objects.create(
+                    project=project, user=request.user, role=ProjectMembership.Role.OWNER
+                )
+        except IntegrityError:
+            return Response({"detail": "A project with that name already exists."}, status=400)
+        return Response(project_payload(membership), status=status.HTTP_201_CREATED)
+
+
+class ProjectMemberListView(APIView):
+    """POST {username, role?}: an owner adds an existing user to the project."""
+
+    def post(self, request, project_id):
+        membership_or_404(request.user, project_id, owner_only=True)
+        role = request.data.get("role") or ProjectMembership.Role.MEMBER
+        if role not in ProjectMembership.Role.values:
+            return Response({"detail": "Role must be owner or member."}, status=400)
+        user = get_user_model().objects.filter(username=str(request.data.get("username") or "").strip()).first()
+        if user is None:
+            return Response({"detail": "No account has that username."}, status=400)
+        ProjectMembership.objects.update_or_create(
+            project_id=project_id, user=user, defaults={"role": role}
+        )
+        return Response(project_payload(membership_or_404(request.user, project_id)))
+
+
+class ProjectMemberView(APIView):
+    """DELETE: an owner removes a member, or a member leaves."""
+
+    def delete(self, request, project_id, user_id):
+        mine = membership_or_404(request.user, project_id)
+        if user_id != request.user.id and mine.role != ProjectMembership.Role.OWNER:
+            raise PermissionDenied("Only a project owner can remove other members.")
+        with transaction.atomic():
+            target = get_object_or_404(
+                ProjectMembership.objects.select_for_update(), project_id=project_id, user_id=user_id
+            )
+            owners = ProjectMembership.objects.filter(
+                project_id=project_id, role=ProjectMembership.Role.OWNER
+            ).count()
+            if target.role == ProjectMembership.Role.OWNER and owners == 1:
+                return Response({"detail": "A project must keep at least one owner."}, status=400)
+            target.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 # ---- Ingest API (used by agents, needs a project API key) ----

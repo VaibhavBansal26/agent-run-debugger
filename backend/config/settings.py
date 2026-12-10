@@ -163,5 +163,9 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 50,
-    'DEFAULT_THROTTLE_RATES': {'login': '10/min'},
+    'DEFAULT_THROTTLE_RATES': {'login': '10/min', 'signup': '5/hour'},
 }
+
+# Anyone who can reach the backend may create an account. A new account sees
+# nothing until it creates a project or an owner adds it to one.
+ALLOW_SIGNUP = os.environ.get("ALLOW_SIGNUP", "1") == "1"

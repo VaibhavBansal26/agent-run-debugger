@@ -1,11 +1,17 @@
 from django.contrib import admin
 
-from .models import Project, Run, Step
+from .models import Project, ProjectMembership, Run, Step
+
+
+class MembershipInline(admin.TabularInline):
+    model = ProjectMembership
+    extra = 0
 
 
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):
     list_display = ("name", "api_key", "created_at")
+    inlines = [MembershipInline]
 
 
 class StepInline(admin.TabularInline):

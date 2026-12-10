@@ -118,25 +118,31 @@ export async function currentUser(): Promise<string | null> {
   return response.ok ? (await response.json()).username : null;
 }
 
-/** Returns a token, or an error message to show on the login form. */
-export async function signIn(
-  username: string,
-  password: string,
-): Promise<{ token: string } | { error: string }> {
+type TokenResult = { token: string } | { error: string };
+
+async function postForToken(path: string, body: object, badRequest: string): Promise<TokenResult> {
   let response: Response;
   try {
-    response = await fetch(`${API_URL}/api/auth/login/`, {
+    response = await fetch(`${API_URL}/api/auth/${path}/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify(body),
     });
   } catch {
     return { error: "Could not reach the backend." };
   }
-  if (response.ok) return { token: (await response.json()).token };
-  if (response.status === 429) return { error: "Too many attempts. Wait a minute and try again." };
-  return { error: "Wrong username or password." };
+  const data = await response.json().catch(() => null);
+  if (response.ok) return { token: data.token };
+  if (response.status === 429) return { error: "Too many attempts. Wait a while and try again." };
+  return { error: data?.detail ?? badRequest };
 }
+
+/** Returns a token, or an error message to show on the form. */
+export const signIn = (username: string, password: string) =>
+  postForToken("login", { username, password }, "Wrong username or password.");
+
+export const signUp = (username: string, password: string) =>
+  postForToken("signup", { username, password }, "Could not create the account.");
 
 export async function signOut() {
   const headers = await authHeaders();
@@ -152,4 +158,35 @@ export async function openRunStream(id: string, after: string, signal: AbortSign
     headers: await authHeaders(),
     signal,
   });
+}
+
+export type Member = { user_id: number; username: string; role: "owner" | "member" };
+
+export type Project = {
+  id: number;
+  name: string;
+  role: "owner" | "member";
+  run_count: number;
+  api_key: string | null; // only owners receive it
+  members: Member[];
+};
+
+export const listProjects = async () => (await get<Project[]>("projects/")) ?? [];
+
+/** Sends a change to the backend. Returns an error message, or null on success. */
+export async function mutate(method: "POST" | "DELETE", path: string, body?: object) {
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}/api/${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", ...(await authHeaders()) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    return "Could not reach the backend.";
+  }
+  if (response.status === 401) redirect("/login");
+  if (response.ok) return null;
+  const data = await response.json().catch(() => null);
+  return (data?.detail as string) ?? `The backend returned ${response.status}.`;
 }
