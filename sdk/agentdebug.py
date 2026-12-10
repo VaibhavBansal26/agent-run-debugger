@@ -5,12 +5,40 @@
         with run.step("llm", "plan", input=messages, model="claude-fable-5-2") as step:
             step.output = {...}
             step.usage(input_tokens=120, output_tokens=40, cost_usd=0.0012)
+
+Or record Claude calls automatically (needs the `anthropic` package):
+
+    claude = instrument(anthropic.Anthropic(), client)
+    with client.run("answer question", input={"question": "..."}):
+        claude.messages.create(...)        # recorded as an "llm" step
+
+    @tool                                   # recorded as a "tool" step
+    def lookup_order(order_id): ...
 """
 
+import contextvars
+import functools
+import inspect
 import json
 import time
 import urllib.request
+import warnings
 from datetime import datetime, timezone
+
+# The run that instrumented calls and @tool functions record into.
+_current_run: "contextvars.ContextVar[Run | None]" = contextvars.ContextVar("agentdebug_run", default=None)
+
+
+def _json_default(value):
+    """Make SDK objects (pydantic models) and other odd values JSON-safe."""
+    if isinstance(value, type):  # e.g. a pydantic class passed as output_format
+        return value.__name__
+    for method in ("to_dict", "model_dump"):
+        if hasattr(value, method):
+            return getattr(value, method)()
+    if isinstance(value, (bytes, bytearray)):
+        return f"<{len(value)} bytes>"
+    return str(value)
 
 
 class Client:
@@ -21,7 +49,7 @@ class Client:
     def _post(self, path: str, body):
         request = urllib.request.Request(
             f"{self.base_url}/api/ingest/{path}",
-            data=json.dumps(body).encode(),
+            data=json.dumps(body, default=_json_default).encode(),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.api_key}",
@@ -46,9 +74,11 @@ class Run:
         return Step(self, kind, name, input, model)
 
     def __enter__(self):
+        self._token = _current_run.set(self)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        _current_run.reset(self._token)
         body = {"status": "failed" if exc else "success", "output": self.output}
         if exc:
             body["error"] = f"{exc_type.__name__}: {exc}"
@@ -79,3 +109,294 @@ class Step:
             self.body["error"] = f"{exc_type.__name__}: {exc}"
         self.run.client._post(f"runs/{self.run.id}/steps/", self.body)
         return False
+
+
+# ---------------------------------------------------------------------------
+# Automatic recording
+# ---------------------------------------------------------------------------
+
+
+def tool(function=None, *, name=None):
+    """Decorator: record each call of a tool function as a "tool" step.
+
+    Records into the run that is currently open (`with client.run(...)`).
+    Outside a run the function is called normally and nothing is recorded.
+    """
+
+    def decorate(fn):
+        step_name = name or fn.__name__
+        signature = inspect.signature(fn)
+
+        def arguments(args, kwargs):
+            try:
+                return dict(signature.bind(*args, **kwargs).arguments)
+            except TypeError:
+                return {"args": list(args), "kwargs": kwargs}
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def async_wrapper(*args, **kwargs):
+                run = _current_run.get()
+                if run is None:
+                    return await fn(*args, **kwargs)
+                with run.step("tool", step_name, input=arguments(args, kwargs)) as step:
+                    step.output = await fn(*args, **kwargs)
+                    return step.output
+
+            return async_wrapper
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            run = _current_run.get()
+            if run is None:
+                return fn(*args, **kwargs)
+            with run.step("tool", step_name, input=arguments(args, kwargs)) as step:
+                step.output = fn(*args, **kwargs)
+                return step.output
+
+        return wrapper
+
+    return decorate(function) if function is not None else decorate
+
+
+# US dollars per million tokens: (input, output, cache read). Used for the cost
+# estimate on each step. Models not listed are recorded with a cost of 0.
+PRICES = {
+    "claude-fable-5-2": (8.00, 40.00, 0.20),
+    "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
+}
+CACHE_WRITE_MULTIPLIER = 1.25  # 5-minute cache writes cost 1.25x input
+
+
+def _usage_numbers(model, usage):
+    """(prompt tokens, output tokens, estimated cost) from a usage dict."""
+    usage = usage or {}
+    fresh = usage.get("input_tokens") or 0
+    cache_read = usage.get("cache_read_input_tokens") or 0
+    cache_write = usage.get("cache_creation_input_tokens") or 0
+    output = usage.get("output_tokens") or 0
+    cost = 0.0
+    if model in PRICES:
+        input_price, output_price, cache_read_price = PRICES[model]
+        cost = (
+            fresh * input_price
+            + cache_write * input_price * CACHE_WRITE_MULTIPLIER
+            + cache_read * cache_read_price
+            + output * output_price
+        ) / 1_000_000
+    return fresh + cache_read + cache_write, output, cost
+
+
+def _to_dict(message):
+    """A message or content block as a plain dict, or None if it is neither."""
+    if not isinstance(message, dict):
+        message = _json_default(message)
+    return message if isinstance(message, dict) else None
+
+
+class _Recorder:
+    """Records one Claude request as an "llm" step. Never raises into the agent."""
+
+    def __init__(self, debug_client, method_name, kwargs):
+        self.debug_client = debug_client
+        self.method_name = method_name
+        self.kwargs = kwargs
+        self.started_at = datetime.now(timezone.utc).isoformat()
+        self.t0 = time.perf_counter()
+        self.done = False
+
+    def finish(self, message=None, error=None):
+        if self.done:
+            return
+        self.done = True
+        try:
+            self._send(_to_dict(message) if message is not None else None, error)
+        except Exception as problem:  # the debugger must not break the agent
+            warnings.warn(f"agentdebug: could not record a Claude call: {problem}", stacklevel=2)
+
+    def _send(self, message, error):
+        message = message or {}
+        # The response names the model that answered, which can differ from the
+        # one requested (aliases, refusal fallbacks).
+        model = message.get("model") or self.kwargs.get("model") or ""
+        prompt_tokens, output_tokens, cost = _usage_numbers(model, message.get("usage"))
+        body = {
+            "kind": "llm",
+            "name": self.method_name,
+            "model": str(model),
+            "input": {key: value for key, value in self.kwargs.items() if key != "model"},
+            "output": (
+                {"content": message.get("content"), "stop_reason": message.get("stop_reason")}
+                if message
+                else None
+            ),
+            "error": f"{type(error).__name__}: {error}" if error else "",
+            "input_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": round(cost, 6),
+            "duration_ms": int((time.perf_counter() - self.t0) * 1000),
+            "started_at": self.started_at,
+        }
+        run = _current_run.get()
+        if run is not None:
+            run.client._post(f"runs/{run.id}/steps/", body)
+            return
+        # No run is open: give this call a run of its own.
+        created = self.debug_client._post("runs/", {"name": self.method_name, "input": body["input"]})
+        self.debug_client._post(f"runs/{created['id']}/steps/", body)
+        self.debug_client._post(
+            f"runs/{created['id']}/finish/",
+            {"status": "failed" if error else "success", "output": body["output"], "error": body["error"]},
+        )
+
+
+class _EventStream:
+    """Wraps `create(stream=True)`: passes events through and rebuilds the message."""
+
+    def __init__(self, stream, recorder):
+        self._stream = stream
+        self._recorder = recorder
+        self._message = None
+        self._partial_json = {}
+
+    def _observe(self, event):
+        kind = getattr(event, "type", None)
+        if kind == "message_start":
+            self._message = _to_dict(event.message)
+            self._message["content"] = []
+        elif self._message is None:
+            return
+        elif kind == "content_block_start":
+            self._message["content"].append(_to_dict(event.content_block))
+        elif kind == "content_block_delta":
+            block, delta = self._message["content"][event.index], event.delta
+            if delta.type == "text_delta":
+                block["text"] = block.get("text", "") + delta.text
+            elif delta.type == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.thinking
+            elif delta.type == "input_json_delta":
+                self._partial_json[event.index] = self._partial_json.get(event.index, "") + delta.partial_json
+        elif kind == "content_block_stop":
+            text = self._partial_json.pop(event.index, "")
+            if text:
+                try:
+                    self._message["content"][event.index]["input"] = json.loads(text)
+                except ValueError:  # cut off mid-way; keep what arrived
+                    self._message["content"][event.index]["input"] = text
+        elif kind == "message_delta":
+            self._message["stop_reason"] = event.delta.stop_reason
+            self._message["usage"] = {**(self._message.get("usage") or {}),
+                                      **{k: v for k, v in _to_dict(event.usage).items() if v is not None}}
+
+    def __iter__(self):
+        try:
+            for event in self._stream:
+                try:
+                    self._observe(event)
+                except Exception:
+                    pass  # an unexpected event shape must not break the agent's stream
+                yield event
+        except BaseException as error:
+            self._recorder.finish(self._message, error if isinstance(error, Exception) else None)
+            raise
+        self._recorder.finish(self._message)
+
+    def __enter__(self):
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._recorder.finish(self._message, exc_info[1] if isinstance(exc_info[1], Exception) else None)
+        return self._stream.__exit__(*exc_info)
+
+    def close(self):
+        self._recorder.finish(self._message)
+        self._stream.close()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class _StreamManager:
+    """Wraps the `with client.messages.stream(...) as stream:` helper."""
+
+    def __init__(self, manager, recorder):
+        self._manager = manager
+        self._recorder = recorder
+        self._stream = None
+
+    def __enter__(self):
+        try:
+            self._stream = self._manager.__enter__()
+        except Exception as error:
+            self._recorder.finish(error=error)
+            raise
+        return self._stream
+
+    def __exit__(self, exc_type, exc, tb):
+        message = None
+        try:
+            # What has arrived so far; complete if the caller read the whole stream.
+            message = self._stream.current_message_snapshot
+        except Exception:
+            pass
+        self._recorder.finish(message, exc if isinstance(exc, Exception) else None)
+        return self._manager.__exit__(exc_type, exc, tb)
+
+
+def _wrap_method(resource, method_name, label, debug_client):
+    original = getattr(resource, method_name)
+
+    async def finish_async(awaitable, recorder, streaming):
+        try:
+            message = await awaitable
+        except Exception as error:
+            recorder.finish(error=error)
+            raise
+        if not streaming:  # async event streams are passed through unrecorded
+            recorder.finish(message)
+        return message
+
+    @functools.wraps(original)
+    def call(*args, **kwargs):
+        recorder = _Recorder(debug_client, label, kwargs)
+        try:
+            result = original(*args, **kwargs)
+        except Exception as error:
+            recorder.finish(error=error)
+            raise
+        if inspect.isawaitable(result):  # AsyncAnthropic
+            return finish_async(result, recorder, bool(kwargs.get("stream")))
+        if method_name == "stream":
+            # The async client's stream helper has no __enter__; leave it alone.
+            return _StreamManager(result, recorder) if hasattr(result, "__enter__") else result
+        if kwargs.get("stream"):
+            return _EventStream(result, recorder)
+        recorder.finish(result)
+        return result
+
+    setattr(resource, method_name, call)
+
+
+def instrument(anthropic_client, debug_client):
+    """Record every Claude request made through `anthropic_client`.
+
+    Patches `messages.create`, `messages.parse` and `messages.stream`, and the
+    same three under `beta.messages`, on this client object only. Returns the
+    same client. Calls made inside `with debug_client.run(...)` become steps of
+    that run; a call made outside any run gets a run of its own.
+
+    Works with `anthropic.Anthropic`. With `anthropic.AsyncAnthropic`, `create`
+    and `parse` are recorded but streamed responses are not. The beta tool
+    runner makes its requests another way and is not recorded.
+    """
+    if getattr(anthropic_client, "_agentdebug_instrumented", False):
+        return anthropic_client
+    for prefix, resource in (("messages", anthropic_client.messages),
+                             ("beta.messages", anthropic_client.beta.messages)):
+        for method_name in ("create", "parse", "stream"):
+            if hasattr(resource, method_name):
+                _wrap_method(resource, method_name, f"{prefix}.{method_name}", debug_client)
+    anthropic_client._agentdebug_instrumented = True
+    return anthropic_client
