@@ -4,6 +4,7 @@ No model API key is needed: the "model" and tools here are scripted, so the
 runs are repeatable and useful for trying the timeline and the run diff.
 
     python examples/sample_agent.py --api-key <key> --scenario all
+    python examples/sample_agent.py --api-key <key> --scenario success --pace 3
 """
 
 import argparse
@@ -23,7 +24,7 @@ class ToolError(Exception):
 
 
 def lookup_order(order_id, scenario):
-    time.sleep(0.12)
+    time.sleep(0.12 + PACE)
     if scenario == "failed":
         raise ToolError(f"orders-db timeout after 5000 ms (order_id={order_id})")
     carrier = "DHL" if scenario != "wrong_carrier" else "UPS"
@@ -31,10 +32,13 @@ def lookup_order(order_id, scenario):
 
 
 def track_parcel(carrier, tracking):
-    time.sleep(0.2)
+    time.sleep(0.2 + PACE)
     if carrier != "DHL":
         return {"found": False, "reason": f"tracking number not recognised by {carrier}"}
     return {"found": True, "location": "Leipzig hub", "eta": "2026-12-12"}
+
+
+PACE = 0.0  # extra seconds before each step, set with --pace to watch a run live
 
 
 def run_agent(client, scenario):
@@ -43,7 +47,7 @@ def run_agent(client, scenario):
         messages = [{"role": "user", "content": QUESTION}]
 
         with run.step("llm", "plan", input=messages, model=MODEL) as step:
-            time.sleep(0.3)
+            time.sleep(0.3 + PACE)
             step.output = {"tool_call": {"name": "lookup_order", "args": {"order_id": 1042}}}
             step.usage(412, 38, 0.0019)
 
@@ -53,7 +57,7 @@ def run_agent(client, scenario):
 
         with run.step("llm", "decide next tool", input=messages + [{"role": "tool", "content": order}],
                       model=MODEL) as step:
-            time.sleep(0.25)
+            time.sleep(0.25 + PACE)
             step.output = {"tool_call": {"name": "track_parcel",
                                          "args": {"carrier": order["carrier"], "tracking": order["tracking"]}}}
             step.usage(530, 44, 0.0024)
@@ -65,7 +69,7 @@ def run_agent(client, scenario):
 
         with run.step("llm", "final answer", input=messages + [{"role": "tool", "content": parcel}],
                       model=MODEL) as step:
-            time.sleep(0.35)
+            time.sleep(0.35 + PACE)
             if parcel["found"]:
                 answer = f"Order 1042 is at the {parcel['location']} and should arrive on {parcel['eta']}."
             else:
@@ -84,7 +88,10 @@ if __name__ == "__main__":
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--scenario", default="all", choices=SCENARIOS + ["all"])
+    parser.add_argument("--pace", type=float, default=0.0,
+                        help="extra seconds per step, to watch the run arrive live")
     args = parser.parse_args()
+    PACE = args.pace
 
     client = Client(args.url, args.api_key)
     for scenario in SCENARIOS if args.scenario == "all" else [args.scenario]:

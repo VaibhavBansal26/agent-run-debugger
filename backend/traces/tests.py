@@ -163,3 +163,34 @@ class AuthTests(APITestCase):
     def test_login_attempts_are_rate_limited(self):
         codes = [self.login("nope").status_code for _ in range(11)]
         self.assertEqual(codes[-1], 429)
+
+
+class EventStreamTests(SignedInTestCase):
+    def setUp(self):
+        super().setUp()
+        self.project = Project.objects.create(name="p")
+        self.auth = {"HTTP_AUTHORIZATION": f"Bearer {self.project.api_key}"}
+
+    def events(self, run_id, after=-1):
+        response = self.client.get(f"/api/runs/{run_id}/events/?after={after}")
+        self.assertEqual(response["Content-Type"], "text/event-stream")
+        body = b"".join(response.streaming_content).decode()
+        return [block.split("\n")[0].removeprefix("event: ") for block in body.strip().split("\n\n")]
+
+    def finished_run(self, steps):
+        run_id = self.client.post("/api/ingest/runs/", {"name": "r"}, format="json", **self.auth).data["id"]
+        body = [{"kind": "tool", "name": "t"} for _ in range(steps)]
+        self.client.post(f"/api/ingest/runs/{run_id}/steps/", body, format="json", **self.auth)
+        self.client.post(f"/api/ingest/runs/{run_id}/finish/", {"status": "success"}, format="json", **self.auth)
+        return run_id
+
+    def test_finished_run_replays_steps_then_done(self):
+        self.assertEqual(self.events(self.finished_run(2)), ["step", "step", "done"])
+
+    def test_after_skips_steps_already_seen(self):
+        self.assertEqual(self.events(self.finished_run(3), after=1), ["step", "done"])
+
+    def test_stream_needs_sign_in(self):
+        run_id = self.finished_run(1)
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get(f"/api/runs/{run_id}/events/").status_code, 401)

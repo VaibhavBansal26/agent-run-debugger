@@ -144,3 +144,12 @@ export async function signOut() {
     await fetch(`${API_URL}/api/auth/logout/`, { method: "POST", headers }).catch(() => null);
   }
 }
+
+export async function openRunStream(id: string, after: string, signal: AbortSignal) {
+  const query = new URLSearchParams({ after });
+  return fetch(`${API_URL}/api/runs/${encodeURIComponent(id)}/events/?${query}`, {
+    cache: "no-store",
+    headers: await authHeaders(),
+    signal,
+  });
+}

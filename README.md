@@ -41,6 +41,19 @@ KEY=$(uv run python manage.py create_project demo)
 python3 ../examples/sample_agent.py --api-key "$KEY" --scenario all
 ```
 
+### Watching a run live
+
+Open a run while its agent is still working and steps appear as they are
+recorded. Ingest sends a Postgres `NOTIFY`; each open page holds a stream that
+`LISTEN`s for it. To try it, slow the sample agent down and open the new run:
+
+```bash
+python3 examples/sample_agent.py --api-key "$KEY" --scenario success --pace 3
+```
+
+Each open stream holds one server thread and one database connection, which is
+fine for local use but needs an async server before many people watch at once.
+
 ### Failure explanations
 
 The run page has an **Explain with Claude** button. It sends the run's full
@@ -75,9 +88,9 @@ Read (header `Authorization: Token <token>`):
 | GET | `/api/runs/<id>/` |
 | GET | `/api/runs/<a>/diff/<b>/` |
 | POST | `/api/runs/<id>/explain/` (body `{regenerate?: true}`) |
+| GET | `/api/runs/<id>/events/?after=<index>` (server-sent events: `step`, then `done`) |
 
 ## Not built yet
 
 - Sign-up, password reset and per-project permissions (every signed-in user sees every project).
-- Live streaming (a running run is polled every two seconds).
 - Date partitioning of the steps table, background jobs, production settings.

@@ -1,6 +1,7 @@
 from django.db import transaction
 from django.db.models import Count, Max, Q, Sum
 from django.db.models.functions import Coalesce
+from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -14,6 +15,7 @@ from rest_framework.views import APIView
 from .diff import diff_runs
 from .explain import ExplainError, explain_run
 from .models import Project, Run, Step
+from .stream import notify_run, run_events
 from .serializers import (
     RunCreateSerializer,
     RunDetailSerializer,
@@ -80,6 +82,21 @@ class RunDetailView(generics.RetrieveAPIView):
 
     def get_queryset(self):
         return runs_with_totals().prefetch_related("steps")
+
+
+class RunEventsView(APIView):
+    """Server-sent events: steps after ?after=<index>, then `done` when the run ends."""
+
+    def get(self, request, pk):
+        get_object_or_404(Run, pk=pk)
+        try:
+            after = int(request.query_params.get("after", -1))
+        except ValueError:
+            after = -1
+        response = StreamingHttpResponse(run_events(pk, after), content_type="text/event-stream")
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
 
 
 class RunDiffView(APIView):
@@ -176,6 +193,7 @@ class IngestStepsView(IngestView):
                 next_index = max(next_index, item["index"]) + 1
                 steps.append(Step(run=run, **item))
             Step.objects.bulk_create(steps)
+            notify_run(run.pk)
         return Response({"created": len(steps)}, status=status.HTTP_201_CREATED)
 
 
@@ -185,4 +203,5 @@ class IngestRunFinishView(IngestView):
         serializer = RunFinishSerializer(run, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save(ended_at=timezone.now())
+        notify_run(run.pk)
         return Response({"id": str(run.id), "status": run.status})

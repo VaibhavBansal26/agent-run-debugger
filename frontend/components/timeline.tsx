@@ -8,33 +8,71 @@ import { KindBadge } from "./badges";
 
 export function Timeline({ run }: { run: RunDetail }) {
   const router = useRouter();
-  const firstError = run.steps.find((step) => step.error);
-  const [selectedId, setSelectedId] = useState<number | null>(
-    (firstError ?? run.steps[0])?.id ?? null,
-  );
-  const selected = run.steps.find((step) => step.id === selectedId) ?? null;
-  const longest = Math.max(1, ...run.steps.map((step) => step.duration_ms));
+  // Steps that arrived over the live stream since the page was rendered.
+  const [streamed, setStreamed] = useState<Step[]>([]);
+  const [live, setLive] = useState(false);
+  const known = new Set(run.steps.map((step) => step.index));
+  const steps = [...run.steps, ...streamed.filter((step) => !known.has(step.index))];
 
-  // While the agent is still working, pull new steps every two seconds.
+  const firstError = steps.find((step) => step.error);
+  const [pickedId, setPickedId] = useState<number | null>(null);
+  // Until the reader clicks a step, follow the first error, else the newest step.
+  const selected =
+    steps.find((step) => step.id === pickedId) ?? firstError ?? steps[steps.length - 1] ?? null;
+  const longest = Math.max(1, ...steps.map((step) => step.duration_ms));
+
+  // While the agent is still working, receive each step as the backend records it.
+  const lastIndex = run.steps.length ? run.steps[run.steps.length - 1].index : -1;
   useEffect(() => {
     if (run.status !== "running") return;
-    const timer = setInterval(() => router.refresh(), 2000);
-    return () => clearInterval(timer);
-  }, [run.status, router]);
+    const source = new EventSource(`/api/runs/${run.id}/stream?after=${lastIndex}`);
+    source.onopen = () => setLive(true);
+    source.addEventListener("step", (event) => {
+      const step: Step = JSON.parse((event as MessageEvent).data);
+      setStreamed((current) =>
+        current.some((s) => s.index === step.index) ? current : [...current, step],
+      );
+    });
+    source.addEventListener("done", () => {
+      source.close();
+      setLive(false);
+      router.refresh(); // pick up the final status, output and totals
+    });
+    // On a dropped connection the browser retries by itself; show that we are not live.
+    source.onerror = () => setLive(false);
+    return () => source.close();
+    // lastIndex is read once per connection on purpose: reconnecting on every
+    // refresh would replay steps the stream has already delivered.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run.id, run.status, router]);
 
-  if (run.steps.length === 0) {
-    return <p className="text-sm text-zinc-500">No steps recorded yet.</p>;
+  const liveBadge = run.status === "running" && (
+    <p className="mb-3 flex items-center gap-2 text-xs text-zinc-500" role="status">
+      <span className={`h-2 w-2 rounded-full ${live ? "animate-pulse bg-emerald-500" : "bg-zinc-400"}`} />
+      {live ? "Live: steps appear as the agent records them" : "Connecting to the live stream…"}
+    </p>
+  );
+
+  if (steps.length === 0) {
+    return (
+      <div>
+        {liveBadge}
+        <p className="text-sm text-zinc-500">No steps recorded yet.</p>
+      </div>
+    );
   }
 
   return (
-    <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+    <div>
+      {liveBadge}
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <ol className="self-start overflow-hidden rounded-lg border border-line">
-        {run.steps.map((step) => (
+        {steps.map((step) => (
           <li key={step.id} className="border-t border-line first:border-t-0">
             <button
-              onClick={() => setSelectedId(step.id)}
+              onClick={() => setPickedId(step.id)}
               className={`w-full px-3 py-2 text-left hover:bg-panel ${
-                step.id === selectedId ? "bg-panel" : ""
+                step.id === selected?.id ? "bg-panel" : ""
               }`}
             >
               <div className="flex items-center gap-2 text-sm">
@@ -57,6 +95,7 @@ export function Timeline({ run }: { run: RunDetail }) {
         ))}
       </ol>
       {selected && <StepInspector step={selected} />}
+      </div>
     </div>
   );
 }
