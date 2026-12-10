@@ -1,0 +1,146 @@
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+
+const API_URL = process.env.API_URL ?? "http://127.0.0.1:8000";
+
+/** httpOnly cookie holding the backend token. Page scripts cannot read it. */
+export const SESSION_COOKIE = "session";
+
+async function authHeaders(): Promise<Record<string, string>> {
+  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  return token ? { Authorization: `Token ${token}` } : {};
+}
+
+export type Status = "running" | "success" | "failed";
+
+export type Step = {
+  id: number;
+  index: number;
+  kind: "llm" | "tool" | "note";
+  name: string;
+  input: unknown;
+  output: unknown;
+  error: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: string;
+  duration_ms: number;
+  started_at: string;
+};
+
+export type RunSummary = {
+  id: string;
+  project: string;
+  name: string;
+  status: Status;
+  error: string;
+  metadata: Record<string, unknown>;
+  started_at: string;
+  ended_at: string | null;
+  step_count: number;
+  total_tokens: number;
+  total_cost_usd: string;
+  total_duration_ms: number;
+};
+
+export type Explanation = {
+  summary: string;
+  culprit_step: number | null;
+  root_cause: string;
+  evidence: string[];
+  suggested_fix: string;
+};
+
+export type RunDetail = RunSummary & {
+  input: unknown;
+  output: unknown;
+  steps: Step[];
+  explanation: Explanation | null;
+  explanation_model: string;
+  explained_at: string | null;
+};
+
+export type DiffRow = { position: number; changed: string[]; a: Step | null; b: Step | null };
+
+export type RunDiff = {
+  a: RunSummary;
+  b: RunSummary;
+  first_divergence: number | null;
+  rows: DiffRow[];
+};
+
+async function get<T>(path: string): Promise<T | null> {
+  const response = await fetch(`${API_URL}/api/${path}`, {
+    cache: "no-store",
+    headers: await authHeaders(),
+  });
+  // Missing, expired or signed-out token.
+  if (response.status === 401) redirect("/login");
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`API ${response.status} for ${path}`);
+  return response.json();
+}
+
+export async function listRuns(filters: { status?: string; q?: string }) {
+  const query = new URLSearchParams();
+  if (filters.status) query.set("status", filters.status);
+  if (filters.q) query.set("q", filters.q);
+  const page = await get<{ count: number; results: RunSummary[] }>(`runs/?${query}`);
+  return page ?? { count: 0, results: [] };
+}
+
+export const getRun = (id: string) => get<RunDetail>(`runs/${id}/`);
+export const getDiff = (a: string, b: string) => get<RunDiff>(`runs/${a}/diff/${b}/`);
+
+/** Asks the backend to have Claude explain the run. Returns an error message on failure. */
+export async function requestExplanation(id: string, regenerate: boolean): Promise<string | null> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}/api/runs/${id}/explain/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(await authHeaders()) },
+      body: JSON.stringify({ regenerate }),
+    });
+  } catch {
+    return "Could not reach the backend.";
+  }
+  if (response.status === 401) redirect("/login");
+  if (response.ok) return null;
+  const body = await response.json().catch(() => null);
+  return body?.detail ?? `The backend returned ${response.status}.`;
+}
+
+export async function currentUser(): Promise<string | null> {
+  const headers = await authHeaders();
+  if (!headers.Authorization) return null;
+  const response = await fetch(`${API_URL}/api/auth/me/`, { cache: "no-store", headers });
+  return response.ok ? (await response.json()).username : null;
+}
+
+/** Returns a token, or an error message to show on the login form. */
+export async function signIn(
+  username: string,
+  password: string,
+): Promise<{ token: string } | { error: string }> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}/api/auth/login/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+  } catch {
+    return { error: "Could not reach the backend." };
+  }
+  if (response.ok) return { token: (await response.json()).token };
+  if (response.status === 429) return { error: "Too many attempts. Wait a minute and try again." };
+  return { error: "Wrong username or password." };
+}
+
+export async function signOut() {
+  const headers = await authHeaders();
+  if (headers.Authorization) {
+    await fetch(`${API_URL}/api/auth/logout/`, { method: "POST", headers }).catch(() => null);
+  }
+}

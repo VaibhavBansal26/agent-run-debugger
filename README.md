@@ -1,0 +1,83 @@
+# Agent Run Debugger
+
+Record, inspect and compare AI agent runs. Agents post each step (model call,
+tool call, inputs, outputs, timing, cost) to a Django API; a Next.js app shows a
+timeline per run and a side-by-side diff of two runs.
+
+- `backend/` Django 6 + Django REST Framework, PostgreSQL 16
+- `frontend/` Next.js 16 (App Router, TypeScript, Tailwind CSS)
+- `sdk/agentdebug.py` small Python client, standard library only
+- `examples/sample_agent.py` scripted agent that produces three sample runs
+
+## Run it
+
+```bash
+docker compose up -d --wait db            # Postgres on localhost:54329
+cd backend
+uv run python manage.py migrate
+uv run python manage.py runserver 8000    # API on http://127.0.0.1:8000
+```
+
+```bash
+cd frontend
+npm install
+npm run dev                               # UI on http://localhost:3000
+```
+
+Create a sign-in for the UI. This makes a user named `dev` and writes its
+password to `backend/.dev-credentials` (not committed):
+
+```bash
+cd backend && uv run python manage.py seed_dev_user
+```
+
+For a named account with your own password, use `uv run python manage.py createsuperuser`.
+
+Create a project, then send sample runs with its key:
+
+```bash
+cd backend
+KEY=$(uv run python manage.py create_project demo)
+python3 ../examples/sample_agent.py --api-key "$KEY" --scenario all
+```
+
+### Failure explanations
+
+The run page has an **Explain with Claude** button. It sends the run's full
+trace to Claude (`claude-opus-5-5`) and stores the answer with the run. Each
+click that reaches Claude is billed to your Anthropic account. The backend needs
+credentials in its environment before it starts:
+
+```bash
+export ANTHROPIC_API_KEY=...   # or sign in with: ant auth login
+```
+
+Tests: `cd backend && uv run python manage.py test`
+
+## API
+
+Ingest (header `Authorization: Bearer <project api key>`):
+
+| Method | Path | Body |
+|---|---|---|
+| POST | `/api/ingest/runs/` | `{name, input?, metadata?}` → `{id}` |
+| POST | `/api/ingest/runs/<id>/steps/` | one step or a list of steps |
+| POST | `/api/ingest/runs/<id>/finish/` | `{status: success\|failed, output?, error?}` |
+
+Sign-in: `POST /api/auth/login/` with `{username, password}` returns `{token}`;
+`POST /api/auth/logout/` deletes it; `GET /api/auth/me/`.
+
+Read (header `Authorization: Token <token>`):
+
+| Method | Path |
+|---|---|
+| GET | `/api/runs/?status=&project=&q=` |
+| GET | `/api/runs/<id>/` |
+| GET | `/api/runs/<a>/diff/<b>/` |
+| POST | `/api/runs/<id>/explain/` (body `{regenerate?: true}`) |
+
+## Not built yet
+
+- Sign-up, password reset and per-project permissions (every signed-in user sees every project).
+- Live streaming (a running run is polled every two seconds).
+- Date partitioning of the steps table, background jobs, production settings.

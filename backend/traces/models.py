@@ -1,0 +1,81 @@
+import secrets
+import uuid
+
+from django.contrib.postgres.indexes import GinIndex
+from django.db import models
+
+
+def generate_api_key() -> str:
+    return "adb_" + secrets.token_urlsafe(24)
+
+
+class Project(models.Model):
+    name = models.CharField(max_length=200, unique=True)
+    api_key = models.CharField(max_length=64, unique=True, default=generate_api_key)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return self.name
+
+
+class Run(models.Model):
+    class Status(models.TextChoices):
+        RUNNING = "running"
+        SUCCESS = "success"
+        FAILED = "failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="runs")
+    name = models.CharField(max_length=300)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.RUNNING)
+    input = models.JSONField(null=True, blank=True)
+    output = models.JSONField(null=True, blank=True)
+    error = models.TextField(blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    started_at = models.DateTimeField(auto_now_add=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+    # Written by Claude on request; see traces/explain.py for the shape.
+    explanation = models.JSONField(null=True, blank=True)
+    explanation_model = models.CharField(max_length=100, blank=True)
+    explained_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-started_at"]
+        indexes = [models.Index(fields=["project", "-started_at"])]
+
+    def __str__(self):
+        return f"{self.name} ({self.status})"
+
+
+class Step(models.Model):
+    class Kind(models.TextChoices):
+        LLM = "llm"
+        TOOL = "tool"
+        NOTE = "note"
+
+    run = models.ForeignKey(Run, on_delete=models.CASCADE, related_name="steps")
+    index = models.PositiveIntegerField()
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    name = models.CharField(max_length=300)
+    input = models.JSONField(null=True, blank=True)
+    output = models.JSONField(null=True, blank=True)
+    error = models.TextField(blank=True)
+    model = models.CharField(max_length=100, blank=True)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    cost_usd = models.DecimalField(max_digits=12, decimal_places=6, default=0)
+    duration_ms = models.PositiveIntegerField(default=0)
+    started_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ["index"]
+        constraints = [
+            models.UniqueConstraint(fields=["run", "index"], name="unique_step_index_per_run")
+        ]
+        indexes = [
+            GinIndex(fields=["input"], name="step_input_gin"),
+            GinIndex(fields=["output"], name="step_output_gin"),
+        ]
+
+    def __str__(self):
+        return f"#{self.index} {self.kind}:{self.name}"
