@@ -1,3 +1,4 @@
+import json
 from rest_framework.test import APITestCase
 
 from django.contrib.auth import get_user_model
@@ -517,3 +518,209 @@ class RedactionTests(SignedInTestCase):
         out = StringIO()
         call_command("redact_existing", "shop", stdout=out)
         self.assertIn("Would redact 0 steps and 0 runs", out.getvalue())
+
+
+class ProxyTests(SignedInTestCase):
+    """The Claude API is a canned transport; nothing leaves the test."""
+
+    def setUp(self):
+        super().setUp()
+        import httpx2
+
+        from . import proxy
+
+        self.project = Project.objects.create(name="proxied")
+        self.join(self.project)
+        self.base = f"/proxy/{self.project.api_key}"
+        self.upstream_requests = []
+        self.replies = []
+
+        def handle(request):
+            self.upstream_requests.append(request)
+            return self.replies.pop(0)
+
+        proxy._http = httpx2.Client(transport=httpx2.MockTransport(handle))
+        self.addCleanup(setattr, proxy, "_http", None)
+        self.httpx = httpx2
+
+    @staticmethod
+    def message(content, stop="end_turn"):
+        return {"id": "msg", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": content,
+                "stop_reason": stop, "usage": {"input_tokens": 1000, "output_tokens": 500}}
+
+    def reply(self, content, stop="end_turn", status=200, headers=None):
+        body = content if status != 200 else self.message(content, stop)
+        self.replies.append(self.httpx.Response(status, json=body, headers={"request-id": "req_1", **(headers or {})}))
+
+    def ask(self, messages, base=None, **extra):
+        body = {"model": "claude-opus-5-5", "max_tokens": 100, "messages": messages, **extra}
+        return self.client.post(
+            f"{base or self.base}/v1/messages", body, format="json",
+            HTTP_X_API_KEY="sk-ant-secret-anthropic-key-000000", HTTP_ANTHROPIC_VERSION="2023-06-01",
+        )
+
+    def runs(self):
+        return self.client.get("/api/runs/?all=1").data["results"]
+
+    def detail(self, index=0):
+        return self.client.get(f"/api/runs/{self.runs()[index]['id']}/").data
+
+    def loop(self):
+        """A two-tool agent loop, as any SDK in any language would send it."""
+        use = lambda i, name, **args: {"type": "tool_use", "id": i, "name": name, "input": args}
+        result = lambda i, content: {"type": "tool_result", "tool_use_id": i, "content": content}
+        self.reply([{"type": "text", "text": "Looking."}, use("t1", "lookup_order", order_id=1042)], "tool_use")
+        self.reply([use("t2", "track_parcel", carrier="DHL")], "tool_use")
+        self.reply([{"type": "text", "text": "It arrives on the 12th."}])
+        messages = [{"role": "user", "content": "Where is order 1042?"}]
+        first = self.ask(messages).json()
+        messages += [{"role": "assistant", "content": first["content"]},
+                     {"role": "user", "content": [result("t1", "carrier DHL")]}]
+        second = self.ask(messages).json()
+        messages += [{"role": "assistant", "content": second["content"]},
+                     {"role": "user", "content": [result("t2", "eta 12th")]}]
+        return self.ask(messages)
+
+    def test_request_and_response_pass_through_unchanged(self):
+        self.reply([{"type": "text", "text": "hi"}], headers={"anthropic-ratelimit-requests-remaining": "9"})
+        response = self.ask([{"role": "user", "content": "hello"}])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["content"][0]["text"], "hi")
+        self.assertEqual(response["request-id"], "req_1")
+        self.assertEqual(response["anthropic-ratelimit-requests-remaining"], "9")
+        sent = self.upstream_requests[0]
+        self.assertEqual(str(sent.url), "https://api.anthropic.com/v1/messages")
+        self.assertEqual(sent.headers["x-api-key"], "sk-ant-secret-anthropic-key-000000")
+        self.assertEqual(sent.headers["anthropic-version"], "2023-06-01")
+        self.assertEqual(json.loads(sent.content)["messages"], [{"role": "user", "content": "hello"}])
+
+    def test_an_agent_loop_becomes_one_run_with_tool_steps(self):
+        self.assertEqual(self.loop().status_code, 200)
+        (run,) = self.runs()
+        self.assertEqual((run["name"], run["status"], run["metadata"]),
+                         ("Where is order 1042?", "success", {"recorded": "by proxy"}))
+        run = self.detail()
+        self.assertEqual([(s["kind"], s["name"]) for s in run["steps"]], [
+            ("llm", "messages"), ("tool", "lookup_order"), ("llm", "messages"),
+            ("tool", "track_parcel"), ("llm", "messages")])
+        self.assertEqual(run["steps"][1]["input"], {"order_id": 1042})
+        self.assertEqual(run["steps"][1]["output"], "carrier DHL")
+        self.assertEqual(run["output"], {"text": "It arrives on the 12th.", "stop_reason": "end_turn"})
+        self.assertEqual(run["total_tokens"], 4500)
+        self.assertEqual(run["steps"][0]["cost_usd"], "0.014000")
+
+    def test_the_anthropic_key_is_never_stored(self):
+        self.loop()
+        from .models import Run, Step
+
+        stored = json.dumps([list(Run.objects.values()), list(Step.objects.values())], default=str)
+        self.assertNotIn("sk-ant-secret", stored)
+        self.assertNotIn("x-api-key", stored.lower())
+
+    def test_a_new_conversation_is_a_new_run_and_identical_openings_stay_apart(self):
+        use = {"type": "tool_use", "id": "a1", "name": "f", "input": {}}
+        opening = [{"role": "user", "content": "Where is my order?"}]
+        self.reply([use], "tool_use")
+        self.reply([{**use, "id": "b1"}], "tool_use")
+        a = self.ask(opening).json()
+        b = self.ask(opening).json()
+        self.assertEqual(len(self.runs()), 2)
+        self.reply([{"type": "text", "text": "for b"}])
+        self.reply([{"type": "text", "text": "for a"}])
+        answer = lambda reply, i: opening + [{"role": "assistant", "content": reply["content"]},
+                                             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": i, "content": "ok"}]}]
+        self.ask(answer(b, "b1"))
+        self.ask(answer(a, "a1"))
+        outputs = sorted((run["started_at"], self.client.get(f"/api/runs/{run['id']}/").data["output"]["text"])
+                         for run in self.runs())
+        self.assertEqual([text for _, text in outputs], ["for a", "for b"])
+
+    def test_a_retryable_error_keeps_the_run_open_for_the_retry(self):
+        overloaded = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+        self.reply(overloaded, status=529)
+        self.reply([{"type": "text", "text": "second time lucky"}])
+        question = [{"role": "user", "content": "hello"}]
+        failed = self.ask(question)
+        self.assertEqual((failed.status_code, failed.json()), (529, overloaded))   # passed on as it came
+        self.assertEqual(self.ask(question).status_code, 200)
+        (run,) = self.runs()
+        steps = self.detail()["steps"]
+        self.assertEqual(run["status"], "success")
+        self.assertEqual([bool(s["error"]) for s in steps], [True, False])
+        self.assertIn("529 overloaded_error", steps[0]["error"])
+
+    def test_a_permanent_error_fails_the_run(self):
+        self.reply({"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}, status=400)
+        self.assertEqual(self.ask([{"role": "user", "content": "hello"}]).status_code, 400)
+        self.assertEqual((self.runs()[0]["status"], self.runs()[0]["error"]), ("failed", "400 invalid_request_error: bad"))
+
+    def test_streamed_replies_are_relayed_and_rebuilt(self):
+        events = [
+            {"type": "message_start", "message": {**self.message([], None), "usage": {"input_tokens": 1000, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Let me "}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "check."}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1,
+             "content_block": {"type": "tool_use", "id": "t1", "name": "lookup_order", "input": {}}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"order_'}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": 'id": 1042}'}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 40}},
+            {"type": "message_stop"},
+        ]
+        wire = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        self.replies.append(self.httpx.Response(200, content=wire, headers={"content-type": "text/event-stream"}))
+        response = self.ask([{"role": "user", "content": "Where is order 1042?"}], stream=True)
+        self.assertEqual(response["Content-Type"], "text/event-stream")
+        self.assertEqual(b"".join(response.streaming_content).decode(), wire)       # byte for byte
+        run = self.detail()
+        self.assertEqual(run["status"], "running")                                  # waiting for the tool result
+        output = run["steps"][0]["output"]
+        self.assertEqual(output["stop_reason"], "tool_use")
+        self.assertEqual(output["content"][0]["text"], "Let me check.")
+        self.assertEqual(output["content"][1]["input"], {"order_id": 1042})
+        self.assertEqual((run["steps"][0]["input_tokens"], run["steps"][0]["output_tokens"]), (1000, 40))
+
+    def test_redaction_applies_to_proxied_runs(self):
+        self.reply([{"type": "text", "text": "Sent to dana@example.com"}])
+        self.ask([{"role": "user", "content": "I am dana@example.com, card 4242 4242 4242 4242"}])
+        run = self.detail()
+        stored = json.dumps([run["name"], run["input"], run["output"], run["steps"]])
+        self.assertNotIn("dana@example.com", stored)
+        self.assertNotIn("4242", stored)
+        self.assertIn("[email]", run["name"])
+        # ...but Claude still received the real message.
+        self.assertIn("dana@example.com", self.upstream_requests[0].content.decode())
+
+    def test_other_endpoints_are_forwarded_without_recording(self):
+        self.replies.append(self.httpx.Response(200, json={"input_tokens": 12}))
+        self.replies.append(self.httpx.Response(200, json={"data": []}))
+        counted = self.client.post(f"{self.base}/v1/messages/count_tokens?beta=true", {"messages": []}, format="json")
+        listed = self.client.get(f"{self.base}/v1/models")
+        self.assertEqual((counted.json(), listed.json()), ({"input_tokens": 12}, {"data": []}))
+        self.assertEqual(str(self.upstream_requests[0].url), "https://api.anthropic.com/v1/messages/count_tokens?beta=true")
+        self.assertEqual(self.upstream_requests[1].method, "GET")
+        self.assertEqual(self.runs(), [])
+
+    def test_key_can_come_from_a_header_and_a_bad_key_is_refused(self):
+        self.reply([{"type": "text", "text": "hi"}])
+        ok = self.client.post("/proxy/v1/messages", {"model": "m", "max_tokens": 1, "messages": []}, format="json",
+                              HTTP_X_AGENTDEBUG_KEY=self.project.api_key, HTTP_X_AGENTDEBUG_AGENT="billing")
+        self.assertEqual(ok.status_code, 200)
+        self.assertNotIn("x-agentdebug-key", self.upstream_requests[0].headers)
+        self.assertEqual(self.runs()[0]["agent"], "billing")
+        refused = self.ask([{"role": "user", "content": "hello"}], base="/proxy/adb_wrong")
+        self.assertEqual((refused.status_code, refused.json()["error"]["type"]), (401, "authentication_error"))
+        self.assertEqual(len(self.upstream_requests), 1)
+
+    def test_unreachable_upstream_is_a_502_in_the_api_error_shape(self):
+        def refuse(request):
+            raise self.httpx.ConnectError("no route")
+
+        from . import proxy
+
+        proxy._http = self.httpx.Client(transport=self.httpx.MockTransport(refuse))
+        response = self.ask([{"role": "user", "content": "hello"}])
+        self.assertEqual((response.status_code, response.json()["type"]), (502, "error"))
+        self.assertEqual(self.runs()[0]["status"], "running")    # retryable: the SDK will try again

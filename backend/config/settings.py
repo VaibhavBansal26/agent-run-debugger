@@ -169,3 +169,6 @@ REST_FRAMEWORK = {
 # Anyone who can reach the backend may create an account. A new account sees
 # nothing until it creates a project or an owner adds it to one.
 ALLOW_SIGNUP = os.environ.get("ALLOW_SIGNUP", "1") == "1"
+
+# Where proxy mode (traces/proxy.py) forwards requests.
+ANTHROPIC_UPSTREAM_URL = os.environ.get("ANTHROPIC_UPSTREAM_URL", "https://api.anthropic.com")

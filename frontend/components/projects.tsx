@@ -29,7 +29,15 @@ export function NewProjectForm() {
   );
 }
 
-export function ProjectCard({ project, me }: { project: Project; me: string }) {
+export function ProjectCard({
+  project,
+  me,
+  backendUrl,
+}: {
+  project: Project;
+  me: string;
+  backendUrl: string;
+}) {
   const isOwner = project.role === "owner";
   const [addError, addAction, adding] = useActionState(addMember.bind(null, project.id), null);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -69,6 +77,17 @@ export function ProjectCard({ project, me }: { project: Project; me: string }) {
               {showKey ? "Hide" : "Show"}
             </button>
           </div>
+          {showKey && (
+            <div className="mt-2 text-xs text-zinc-500">
+              <p>Python: set this as <code className="font-mono">AGENTDEBUG_KEY</code>.</p>
+              <p className="mt-1">
+                Any other language: use this as your Anthropic base URL and change nothing else.
+              </p>
+              <code className="mt-1 block rounded bg-panel px-2 py-1 font-mono break-all text-foreground">
+                {backendUrl}/proxy/{project.api_key}
+              </code>
+            </div>
+          )}
         </div>
       )}
 

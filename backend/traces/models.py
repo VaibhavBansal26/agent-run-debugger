@@ -63,6 +63,12 @@ class Run(models.Model):
     parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.CASCADE, related_name="children")
     parent_span = models.CharField(max_length=64, blank=True)
     agent = models.CharField(max_length=100, blank=True)
+    # Proxy mode bookkeeping (traces/proxy.py): the fingerprint of the
+    # conversation this run is waiting to be continued from, the tool calls
+    # Claude asked for last, and when the run was last heard from.
+    proxy_prefix = models.CharField(max_length=40, blank=True, db_index=True)
+    proxy_state = models.JSONField(default=dict, blank=True)
+    proxy_touched = models.DateTimeField(null=True, blank=True)
     started_at = models.DateTimeField(auto_now_add=True)
     ended_at = models.DateTimeField(null=True, blank=True)
     # Written by Claude on request; see traces/explain.py for the shape.

@@ -1,5 +1,5 @@
 import { NewProjectForm, ProjectCard } from "@/components/projects";
-import { currentUser, listProjects } from "@/lib/api";
+import { BACKEND_URL, currentUser, listProjects } from "@/lib/api";
 
 export const metadata = { title: "Projects · Agent Run Debugger" };
 
@@ -21,7 +21,7 @@ export default async function Page() {
       ) : (
         <div className="mt-6 space-y-4">
           {projects.map((project) => (
-            <ProjectCard key={project.id} project={project} me={username ?? ""} />
+            <ProjectCard key={project.id} project={project} me={username ?? ""} backendUrl={BACKEND_URL} />
           ))}
         </div>
       )}

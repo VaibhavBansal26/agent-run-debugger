@@ -76,6 +76,44 @@ its README covers the settings, the optional explicit API (`run`, `@tool`,
 calls the real API, so it needs Anthropic credentials and is billed to your
 account.
 
+### Agents in other languages: proxy mode
+
+An agent written in TypeScript, Go, Java or anything else needs no library.
+Point its Anthropic base URL at the debugger, with the project key in the path:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8000/proxy/adb_...
+```
+
+The official Python and TypeScript SDKs read `ANTHROPIC_BASE_URL`; in other
+SDKs set the client's base URL option to the same value. The Projects page
+shows the full URL for each project when you reveal its key.
+
+The debugger forwards every request to the Claude API unchanged and returns
+the response unchanged, streaming included. Requests to `/v1/messages` are
+recorded on the way through, the same way the Python package records them:
+grouped into runs by conversation, with tool steps read from the messages.
+Redaction applies if the project has it on. Other endpoints (token counting,
+models, files, batches) are forwarded without being recorded.
+
+Before you use it:
+
+- **Your Anthropic API key passes through the debugger.** It is forwarded in
+  the request headers and never stored or logged, but whoever runs the
+  debugger could read it. Only proxy through a debugger you run or trust.
+- **The project key is in the URL**, so it can appear in web server access
+  logs. Send it in an `x-agentdebug-key` header instead (base URL
+  `…/proxy`) if your SDK lets you add default headers.
+- It adds a network hop to every model call, and if the debugger is down the
+  agent's calls fail. The Python package has neither drawback.
+- Sub-agent runs are not linked in proxy mode; each conversation is its own
+  run. An optional `x-agentdebug-agent` header labels the run's agent.
+- A run whose agent stops mid-conversation is marked failed after 30 minutes.
+- Each proxied request holds one server thread for as long as the model takes.
+
+Set `ANTHROPIC_UPSTREAM_URL` on the backend to forward somewhere other than
+`https://api.anthropic.com`.
+
 ### Several agents
 
 A run started while another run is open becomes that run's **sub-agent run**.

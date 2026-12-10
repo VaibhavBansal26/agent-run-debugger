@@ -3,6 +3,9 @@ import { redirect } from "next/navigation";
 
 const API_URL = process.env.API_URL ?? "http://127.0.0.1:8000";
 
+/** The backend's address, shown to owners so they can point an agent at it. */
+export const BACKEND_URL = API_URL;
+
 /** httpOnly cookie holding the backend token. Page scripts cannot read it. */
 export const SESSION_COOKIE = "session";
 
