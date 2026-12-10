@@ -12,13 +12,10 @@ Nothing below mentions steps: instrument() records every Claude request and
 
 import argparse
 import json
-import sys
-from pathlib import Path
 
 import anthropic
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sdk"))
-from agentdebug import Client, instrument, tool  # noqa: E402
+from agentdebug import Client, instrument, tool
 
 MODEL = "claude-opus-5-5"
 

@@ -9,3 +9,11 @@ dependencies = [
     "djangorestframework>=3.18.3",
     "psycopg[binary]>=3.3.10",
 ]
+
+[dependency-groups]
+dev = [
+    "agent-run-debugger",
+]
+
+[tool.uv.sources]
+agent-run-debugger = { git = "https://github.com/VaibhavBansal26/agentdebug-python" }

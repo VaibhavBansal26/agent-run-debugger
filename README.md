@@ -6,7 +6,7 @@ timeline per run and a side-by-side diff of two runs.
 
 - `backend/` Django 6 + Django REST Framework, PostgreSQL 16
 - `frontend/` Next.js 16 (App Router, TypeScript, Tailwind CSS)
-- `sdk/agentdebug.py` small Python client, standard library only
+- [agentdebug-python](https://github.com/VaibhavBansal26/agentdebug-python) (separate repository): the Python package agents install
 - `examples/sample_agent.py` scripted agent that produces three sample runs
 - `examples/claude_agent.py` real Claude agent, recorded automatically
 - `examples/multi_agent.py` scripted orchestrator with sub-agents (free to run)
@@ -41,42 +41,40 @@ user an owner, so the project's runs show up for them:
 ```bash
 cd backend
 KEY=$(uv run python manage.py create_project demo --owner dev)
-python3 ../examples/sample_agent.py --api-key "$KEY" --scenario all
+uv run python ../examples/sample_agent.py --api-key "$KEY" --scenario all
 ```
 
-### Recording a Claude agent automatically
+### Recording your own agent
 
-Copy `sdk/agentdebug.py` into your agent's project, then:
+Install the package in your agent's project and set two variables (the key
+comes from the Projects page):
+
+```bash
+pip install "agent-run-debugger @ git+https://github.com/VaibhavBansal26/agentdebug-python"
+export AGENTDEBUG_URL=http://127.0.0.1:8000
+export AGENTDEBUG_KEY=adb_...
+```
+
+Then add one line where your program starts, or set `AGENTDEBUG_AUTO=1` and
+change no code:
 
 ```python
-import anthropic
-from agentdebug import Client, instrument, tool
-
-debug = Client("http://127.0.0.1:8000", project_api_key)
-claude = instrument(anthropic.Anthropic(), debug)
-
-@tool
-def lookup_order(order_id): ...
-
-with debug.run("order status question", input={"question": question}):
-    claude.messages.create(...)   # an "llm" step: prompt, reply, tokens, cost
-    lookup_order(1042)            # a "tool" step: arguments, result, errors
+import agentdebug
+agentdebug.init()
 ```
 
-- `instrument()` records `messages.create`, `messages.parse` and
-  `messages.stream`, and the same under `beta.messages`, including streamed
-  replies. A call made outside `debug.run(...)` gets a run of its own.
-- Cost is an estimate from the price table in `agentdebug.py`; models not in
-  the table are recorded with a cost of 0.
-- If the debugger is unreachable, the Claude call still succeeds and a warning
-  is raised instead.
-- Not recorded: streamed replies from `AsyncAnthropic`, and requests made by
-  the SDK's beta tool runner.
+Every Claude request made with the `anthropic` package is recorded from then
+on. Calls are grouped into runs by the conversation they carry, tool steps are
+read from the messages, and everything is sent from a background thread.
 
-`examples/claude_agent.py` is a complete agent built this way. It calls the
-real API, so it needs Anthropic credentials and is billed to your account.
+The package lives in its own repository,
+[agentdebug-python](https://github.com/VaibhavBansal26/agentdebug-python);
+its README covers the settings, the optional explicit API (`run`, `@tool`,
+`instrument`) and the limits of automatic recording.
 
-SDK tests (offline): `cd backend && uv run python -m unittest discover -s ../sdk -p "test_*.py"`
+`examples/claude_agent.py` is a complete agent using the explicit API. It
+calls the real API, so it needs Anthropic credentials and is billed to your
+account.
 
 ### Several agents
 
@@ -86,8 +84,9 @@ the orchestrator step that started it, and Explain reads the whole tree, so it
 can name a step inside a sub-agent as the cause of the orchestrator's failure.
 
 ```python
-from agentdebug import as_agent, handoff, in_run
+from agentdebug import Client, as_agent, handoff, in_run
 
+debug = Client(url, key)
 with debug.run("plan trip", agent="orchestrator") as run:
     with run.step("tool", "delegate research"):
         with debug.run("find flights", agent="researcher"):   # sub-agent run
@@ -106,7 +105,7 @@ with debug.run("plan trip", agent="orchestrator") as run:
 - The run list shows top-level runs only (`/api/runs/?all=1` lists every run).
 - A tree is cut off at 200 sub-agent runs.
 
-Try it: `python3 examples/multi_agent.py --api-key "$KEY" --scenario all`
+Try it: `cd backend && uv run python ../examples/multi_agent.py --api-key "$KEY" --scenario all`
 (add `--pace 3` and open the running run to watch the tree fill in).
 
 ### Redacting customer data
@@ -158,7 +157,7 @@ recorded. Ingest sends a Postgres `NOTIFY`; each open page holds a stream that
 `LISTEN`s for it. To try it, slow the sample agent down and open the new run:
 
 ```bash
-python3 examples/sample_agent.py --api-key "$KEY" --scenario success --pace 3
+cd backend && uv run python ../examples/sample_agent.py --api-key "$KEY" --scenario success --pace 3
 ```
 
 Each open stream holds one server thread and one database connection, which is
@@ -195,7 +194,7 @@ Ingest (header `Authorization: Bearer <project api key>`):
 
 | Method | Path | Body |
 |---|---|---|
-| POST | `/api/ingest/runs/` | `{name, input?, metadata?, agent?, parent_run_id?, parent_span?}` → `{id}` |
+| POST | `/api/ingest/runs/` | `{name, id?, input?, metadata?, agent?, parent_run_id?, parent_span?}` → `{id}` |
 | POST | `/api/ingest/runs/<id>/steps/` | one step or a list of steps |
 | POST | `/api/ingest/runs/<id>/finish/` | `{status: success\|failed, output?, error?}` |
 

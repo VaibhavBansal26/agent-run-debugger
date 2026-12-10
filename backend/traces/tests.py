@@ -29,6 +29,13 @@ class IngestAndReadTests(SignedInTestCase):
         self.assertEqual(response.status_code, 201)
         return run_id
 
+    def test_agent_can_choose_the_run_id_once(self):
+        chosen = "11111111-2222-4333-8444-555555555555"
+        post = lambda: self.client.post("/api/ingest/runs/", {"name": "r", "id": chosen}, format="json", **self.auth)
+        self.assertEqual(post().data["id"], chosen)
+        self.assertEqual(post().status_code, 409)
+        self.assertEqual(self.client.get(f"/api/runs/{chosen}/").status_code, 200)
+
     def test_ingest_requires_api_key_even_when_signed_in(self):
         response = self.client.post("/api/ingest/runs/", {"name": "r"}, format="json")
         self.assertEqual(response.status_code, 403)
@@ -454,6 +461,21 @@ class RedactionTests(SignedInTestCase):
         self.assertEqual((step["input"], step["output"]), (self.MASKED, self.MASKED))
         self.assertEqual(step["error"], "no account for [email]")
         self.assertEqual(run["name"], "for dana@example.com")  # names are left alone
+
+    def test_server_and_package_rules_agree(self):
+        from agentdebug import Redactor as PackageRedactor
+
+        from .redact import Redactor
+
+        sample = {
+            "customer": {"firstName": "Dana", "email": "dana@example.com", "shippingAddress": {"zip": "90210"}},
+            "message": "I'm dana.k+shop@mail.co.uk, call +44 20 7946 0958 or (415) 555-0132. "
+                       "Card 4242 4242 4242 4242, SSN 078-05-1120, key sk-ant-abcdefghijklmnopqrstuv.",
+            "order": {"order_id": 1042, "placed": "2026-12-09 23:52:11", "big_id": "1234567890123456"},
+            "llm": {"max_tokens": 16000, "api_key": "x", "headers": "Authorization: Bearer abcdefghijklmnop1234"},
+        }
+        self.assertEqual(Redactor()(sample), PackageRedactor()(sample))
+        self.assertNotEqual(Redactor()(sample), sample)
 
     def test_owner_can_turn_it_off_and_member_cannot(self):
         url = f"/api/projects/{self.project.id}/"

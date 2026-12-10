@@ -12,8 +12,8 @@ This catches structured data and well-formed values. It does not understand
 language: a name or street address written in free text ("ship it to Dana at
 12 Elm Road") is not detected.
 
-The same class is in sdk/agentdebug.py, which must stay a single dependency-free
-file; sdk/test_instrument.py checks the two copies agree.
+The same class ships in the agent-run-debugger package, which has no
+dependencies and so cannot import this one; a test here checks the two agree.
 """
 
 import re

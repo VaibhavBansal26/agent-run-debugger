@@ -3,6 +3,11 @@ revision = 3
 requires-python = ">=3.13"
 
 [[package]]
+name = "agent-run-debugger"
+version = "0.1.0"
+source = { git = "https://github.com/VaibhavBansal26/agentdebug-python#5c5e2145688f2f2ba6b14f399e96b213a20f3ae5" }
+
+[[package]]
 name = "annotated-types"
 version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -64,6 +69,11 @@ dependencies = [
     { name = "psycopg", extra = ["binary"] },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "agent-run-debugger" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=2.19.0" },
@@ -72,6 +82,9 @@ requires-dist = [
     { name = "djangorestframework", specifier = ">=3.18.3" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.10" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "agent-run-debugger", git = "https://github.com/VaibhavBansal26/agentdebug-python" }]
 
 [[package]]
 name = "django"

@@ -68,11 +68,13 @@ class RunDetailSerializer(RunTreeNodeSerializer):
 
 class RunCreateSerializer(serializers.ModelSerializer):
     parent_run_id = serializers.UUIDField(required=False, allow_null=True)
+    # An agent that sends in the background picks the id itself, so it can
+    # record steps without waiting for this request to come back.
+    id = serializers.UUIDField(required=False)
 
     class Meta:
         model = Run
         fields = ["id", "name", "input", "metadata", "agent", "parent_run_id", "parent_span"]
-        read_only_fields = ["id"]
 
 
 class RunFinishSerializer(serializers.ModelSerializer):

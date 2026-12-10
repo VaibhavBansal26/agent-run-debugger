@@ -2,7 +2,7 @@
 
 No model is called: every "llm" step is canned, so this is free to run.
 
-    python3 examples/multi_agent.py --api-key <project key> --scenario all
+    cd backend && uv run python ../examples/multi_agent.py --api-key <project key> --scenario all
 
 An orchestrator answers "which laptop should we buy?" with three kinds of help:
 
@@ -21,13 +21,10 @@ Scenarios:
 
 import argparse
 import json
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sdk"))
-from agentdebug import Client, as_agent, handoff, in_run, tool  # noqa: E402
+from agentdebug import Client, as_agent, handoff, in_run, tool
 
 PACE = 0.0
 SPECS = {

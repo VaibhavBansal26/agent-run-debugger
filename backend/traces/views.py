@@ -369,6 +369,10 @@ class IngestRunCreateView(IngestView):
         parent_id = serializer.validated_data.pop("parent_run_id", None)
         if parent_id and not Run.objects.filter(pk=parent_id, project=self.project).exists():
             return Response({"detail": "The parent run is not in this project."}, status=400)
+        run_id = serializer.validated_data.get("id")
+        if run_id and Run.objects.filter(pk=run_id).exists():
+            # Say the same thing whoever owns it, so ids cannot be probed.
+            return Response({"detail": "A run with this id already exists."}, status=409)
         with transaction.atomic():
             run = serializer.save(project=self.project, parent_id=parent_id)
             if parent_id:

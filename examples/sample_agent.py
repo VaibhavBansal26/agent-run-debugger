@@ -3,17 +3,15 @@
 No model API key is needed: the "model" and tools here are scripted, so the
 runs are repeatable and useful for trying the timeline and the run diff.
 
-    python examples/sample_agent.py --api-key <key> --scenario all
-    python examples/sample_agent.py --api-key <key> --scenario success --pace 3
+    cd backend
+    uv run python ../examples/sample_agent.py --api-key <key> --scenario all
+    uv run python ../examples/sample_agent.py --api-key <key> --scenario success --pace 3
 """
 
 import argparse
-import sys
 import time
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sdk"))
-from agentdebug import Client  # noqa: E402
+from agentdebug import Client
 
 MODEL = "claude-fable-5-2"
 QUESTION = "Where is order 1042 and when will it arrive?"
